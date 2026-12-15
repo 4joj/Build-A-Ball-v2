@@ -393,6 +393,19 @@ local function setGameAutoAttack(on)
 	fireEvent("Settings", "Set", "AutoAttack", on and true or false)
 end
 
+-- the game's own GodMode: EncounterController clamps every damage to min(dmg, Health - 1)
+-- when ReplicatedStorage:GetAttribute("GodMode") is set, so you can't drop below 1 HP
+local function setGameGod(on)
+	pcall(function()
+		ReplicatedStorage:SetAttribute("GodMode", on and true or nil)
+	end)
+end
+
+-- bank the current run's wins: LeavingController leaves the run via this RemoteFunction
+local function cashOutWins()
+	return invoke("LeavingReward")
+end
+
 local function stageCFrame(n)
 	if not Maps then
 		return nil
@@ -737,6 +750,9 @@ RunService.Heartbeat:Connect(function()
 			h.JumpPower = CFG.JumpPower
 		end
 		if CFG.GodMode then
+			if ReplicatedStorage:GetAttribute("GodMode") ~= true then
+				setGameGod(true)
+			end
 			h.Health = h.MaxHealth
 		end
 	end
@@ -1528,7 +1544,9 @@ local function buildMenu()
 	end, function(d)
 		CFG.GiveUp = math.clamp(CFG.GiveUp + d * 15, 30, 300)
 	end)
-	toggleRow(pages.farm, 11, "GodMode", "God mode", "Keep your health topped up")
+	toggleRow(pages.farm, 11, "GodMode", "God mode", "Clamp all damage - can't drop below 1 HP", function(on)
+		setGameGod(on)
+	end)
 
 	-- PLAYER
 	toggleRow(pages.player, 1, "WalkSpeedOn", "Walk speed", "Override your run speed")
@@ -1611,6 +1629,23 @@ local function buildMenu()
 		local ok, msg = redeemCode(codeBox.Text)
 		codeStatus.Text = msg
 		notify("Code: " .. msg)
+	end))
+	local cashCard = card(pages.rewards, 5, 72)
+	label(cashCard, "Bank your run wins", 12, Enum.Font.GothamBold, T.text, {
+		Position = UDim2.fromOffset(14, 10),
+		Size = UDim2.new(1, -120, 0, 16),
+	})
+	label(cashCard, "Leaves the run and claims pending wins so a death can't wipe them", 10, Enum.Font.GothamMedium, T.sub, {
+		Position = UDim2.fromOffset(14, 30),
+		Size = UDim2.new(1, -120, 0, 30),
+		TextWrapped = true,
+		TextTruncate = Enum.TextTruncate.None,
+		TextYAlignment = Enum.TextYAlignment.Top,
+	})
+	local cashBtn = smallButton(cashCard, "CASH OUT", true, UDim2.fromOffset(92, 30), UDim2.new(1, -106, 0, 21))
+	table.insert(connections, cashBtn.Activated:Connect(function()
+		local ok = cashOutWins()
+		notify(ok and "Cashed out - wins banked" or "Cash out failed")
 	end))
 	label(pages.rewards, "Quests/codes go through the game's own checks, so invalid ones just do nothing.", 10, Enum.Font.GothamMedium, T.sub, {
 		LayoutOrder = 3,
