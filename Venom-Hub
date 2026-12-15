@@ -461,6 +461,7 @@ local function winPadFor(stage)
 end
 
 local curTarget, collectStage, collectSince = nil, nil, 0
+local cooldownUntil = {}
 local climbStage = 1
 local stageStart = 0
 local VENOM_ENEMY_TAG = "VenomEnemy"   -- EnemyController.TAG, build 116448925875915
@@ -513,9 +514,44 @@ local function nearestVenom(center, radius)
 	return best, bestD
 end
 
+-- use the game's own per-stage replay cooldown so our timing matches the server
+local EncountersCfg = nil
+pcall(function()
+	EncountersCfg = require(ReplicatedStorage.Shared.Config.Encounters)
+end)
+local function replayAfter(n)
+	if EncountersCfg and EncountersCfg.ReplayAfter then
+		local ok, v = pcall(EncountersCfg.ReplayAfter, n)
+		if ok and type(v) == "number" and v > 0 then
+			return v
+		end
+	end
+	return 60
+end
+
+local function stageReady(n)
+	return os.clock() >= (cooldownUntil[n] or 0)
+end
+
+-- manual mode: a stage is on cooldown after you clear it, so if the selected one isn't
+-- ready, drop to the highest lower stage that IS ready and farm/collect that until the
+-- selected one comes back. if everything below is also on cooldown, wait on the selected
+local function manualPickStage()
+	local sel = math.max(1, CFG.ManualStage)
+	if stageReady(sel) then
+		return sel
+	end
+	for n = sel - 1, 1, -1 do
+		if stageReady(n) then
+			return n
+		end
+	end
+	return sel
+end
+
 local function targetStage()
 	if CFG.StageMode == "manual" then
-		return math.max(1, CFG.ManualStage)
+		return manualPickStage()
 	end
 	return math.max(1, climbStage)
 end
@@ -531,6 +567,7 @@ local function rebuildStageList()
 	climbStage = math.max(1, CFG.StartStage)
 	curTarget = nil
 	stageStart = 0
+	cooldownUntil = {}
 end
 
 -- parse LocalPlayer.WinReady ("...,n,...") into a set of cleared-but-uncollected stages
@@ -624,6 +661,14 @@ local function stagesStep()
 		curTarget = targetStage()
 		stageStart = os.clock()
 	end
+	-- manual: rotate to a ready stage each tick (cooldowns change over time)
+	if CFG.StageMode == "manual" and not collectStage then
+		local pick = manualPickStage()
+		if pick ~= curTarget then
+			curTarget = pick
+			stageStart = os.clock()
+		end
+	end
 	if clearedFlag then
 		clearedFlag = false
 		stats.cleared = (stats.cleared or 0) + 1
@@ -635,6 +680,7 @@ local function stagesStep()
 		if not stageCountedReady(collectStage) then
 			stats.collected = (stats.collected or 0) + 1
 			local done = collectStage
+			cooldownUntil[done] = os.clock() + replayAfter(done)
 			collectStage = nil
 			if done == curTarget and CFG.StageMode ~= "manual" then
 				climbStage += 1
@@ -663,6 +709,7 @@ local function stagesStep()
 
 	-- current stage cleared: collect its win at the pad (default), or just advance if off
 	if stageCountedReady(curTarget) then
+		cooldownUntil[curTarget] = os.clock() + replayAfter(curTarget)
 		if CFG.CollectWins then
 			collectStage = curTarget
 			collectSince = os.clock()
