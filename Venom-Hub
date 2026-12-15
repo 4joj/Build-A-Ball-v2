@@ -69,6 +69,7 @@ local CFG = {
 	StageMode = "climb",
 	ManualStage = 1,
 	StartStage = 1,
+	CollectWins = true,
 	GiveUp = 90,
 	GodMode = false,
 	AutoRaid = false,
@@ -458,7 +459,7 @@ local function winPadFor(stage)
 	return nil
 end
 
-local curTarget, stageSince = nil, 0
+local curTarget, collectStage, collectSince = nil, nil, 0
 local climbStage = 1
 local stageStart = 0
 local VENOM_ENEMY_TAG = "VenomEnemy"   -- EnemyController.TAG, build 116448925875915
@@ -531,6 +532,34 @@ local function rebuildStageList()
 	stageStart = 0
 end
 
+-- parse LocalPlayer.WinReady ("...,n,...") into a set of cleared-but-uncollected stages
+local function winReadySet()
+	local a = LocalPlayer:GetAttribute("WinReady")
+	local set = {}
+	if type(a) == "string" then
+		for n in a:gmatch("%d+") do
+			set[tonumber(n)] = true
+		end
+	end
+	return set
+end
+
+-- stand on a stage's win pad slowly to collect its win. the pad ignores the touch if
+-- you're moving faster than Encounters.PadFlySpeed (40), so we zero velocity first.
+-- collecting pays 2x automatically if you own the DoubleWins pass, otherwise regular
+local function standOnPad(stage)
+	local pad = winPadFor(stage)
+	local root = hrp()
+	if not pad or not root then
+		return false
+	end
+	pcall(function()
+		root.AssemblyLinearVelocity = Vector3.zero
+	end)
+	root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 3, 0))
+	return true
+end
+
 local function stagesStep()
 	setGameAutoAttack(true)
 	local root = hrp()
@@ -545,18 +574,56 @@ local function stagesStep()
 		clearedFlag = false
 		stats.cleared = (stats.cleared or 0) + 1
 	end
-	-- stage actually cleared (server added it to WinReady): climb to the next one.
-	-- bosses raise shields and spawn add waves with gaps, so we advance ONLY on this
-	-- real signal, never on a momentary empty zone - that used to skip off the boss
-	if CFG.StageMode ~= "manual" and stageCountedReady(curTarget) then
-		climbStage += 1
-		curTarget = targetStage()
-		stageStart = os.clock()
-		if uiNotify then
-			uiNotify("Cleared -> stage " .. tostring(curTarget))
+
+	-- collecting a cleared stage's win by standing on its pad until the server removes
+	-- it from WinReady. this is what actually banks the win (2x if you own the pass)
+	if collectStage then
+		if not stageCountedReady(collectStage) then
+			stats.collected = (stats.collected or 0) + 1
+			local done = collectStage
+			collectStage = nil
+			if done == curTarget and CFG.StageMode ~= "manual" then
+				climbStage += 1
+				curTarget = targetStage()
+				stageStart = os.clock()
+				if uiNotify then
+					uiNotify("Collected stage " .. tostring(done) .. " -> stage " .. tostring(curTarget))
+				end
+			end
+			return
 		end
+		-- give up collecting this one if the pad can't be reached or it never clears
+		if not standOnPad(collectStage) or os.clock() - collectSince > 6 then
+			local done = collectStage
+			collectStage = nil
+			if done == curTarget and CFG.StageMode ~= "manual" then
+				climbStage += 1
+				curTarget = targetStage()
+				stageStart = os.clock()
+			end
+			return
+		end
+		stats.status = "stage " .. tostring(collectStage) .. " - collecting win"
 		return
 	end
+
+	-- current stage cleared: collect its win at the pad (default), or just advance if off
+	if stageCountedReady(curTarget) then
+		if CFG.CollectWins then
+			collectStage = curTarget
+			collectSince = os.clock()
+			return
+		elseif CFG.StageMode ~= "manual" then
+			climbStage += 1
+			curTarget = targetStage()
+			stageStart = os.clock()
+			if uiNotify then
+				uiNotify("Cleared -> stage " .. tostring(curTarget))
+			end
+			return
+		end
+	end
+
 	local cf = stageCFrame(curTarget)
 	if not cf then
 		stats.status = "stage " .. tostring(curTarget) .. " has no map data"
@@ -597,17 +664,29 @@ local function stagesStep()
 			or ("stage " .. tostring(curTarget) .. " - shield up, holding a pillar")
 		return
 	end
-	-- truly nothing to fight. hold and wait; if the stage drags past the timeout, bank
-	-- every win earned this run (LeavingReward) so a wall can't waste it, then restart
+	-- stuck on this stage too long: go collect every win already earned this run by
+	-- teleporting to each cleared stage's pad, lowest first, then restart the climb
 	if CFG.StageMode ~= "manual" and os.clock() - stageStart > CFG.GiveUp then
-		stats.status = "stage " .. tostring(curTarget) .. " stuck - cashing out wins"
-		cashOutWins()
+		local lowest
+		for n in pairs(winReadySet()) do
+			if not lowest or n < lowest then
+				lowest = n
+			end
+		end
+		if lowest then
+			collectStage = lowest
+			collectSince = os.clock()
+			if uiNotify then
+				uiNotify("Stuck on " .. tostring(curTarget) .. " - collecting win from stage " .. tostring(lowest))
+			end
+			return
+		end
 		if uiNotify then
-			uiNotify("Stuck on stage " .. tostring(curTarget) .. " - banked wins, restarting")
+			uiNotify("Stuck on stage " .. tostring(curTarget) .. " - restarting run")
 		end
 		climbStage = math.max(1, CFG.StartStage)
 		curTarget = targetStage()
-		stageStart = os.clock() + 4
+		stageStart = os.clock()
 		return
 	end
 	stats.status = "stage " .. tostring(curTarget) .. " - waiting for enemies"
@@ -1719,6 +1798,7 @@ local function buildMenu()
 	toggleRow(pages.farm, 11, "GodMode", "God mode", "Clamp all damage - can't drop below 1 HP", function(on)
 		setGameGod(on)
 	end)
+	toggleRow(pages.farm, 12, "CollectWins", "Collect wins", "Step on each pad to bank the win (2x if you own it)")
 
 	-- PLAYER
 	toggleRow(pages.player, 1, "WalkSpeedOn", "Walk speed", "Override your run speed")
