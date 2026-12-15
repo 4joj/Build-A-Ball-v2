@@ -199,9 +199,59 @@ do
 		end))
 	end
 end
-local function playerEvolutions()
+local Maps
+pcall(function()
+	local shared = ReplicatedStorage:FindFirstChild("Shared")
+	local mm = shared and shared:FindFirstChild("Maps")
+	if mm and mm:IsA("ModuleScript") then
+		Maps = require(mm)
+	end
+end)
+
+local Controllers
+pcall(function()
+	local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+	Controllers = ps and ps:FindFirstChild("Controllers")
+end)
+local function getController(nm)
+	if not Controllers then
+		return nil
+	end
+	local m = Controllers:FindFirstChild(nm)
+	if m and m:IsA("ModuleScript") then
+		local ok, c = pcall(require, m)
+		if ok then
+			return c
+		end
+	end
+	return nil
+end
+local CombatController = getController("CombatController")
+local DataController = getController("DataController")
+
+local function dataGet(key)
+	if DataController then
+		local ok, v = pcall(function()
+			return DataController:Get(key)
+		end)
+		if ok and v ~= nil then
+			return v
+		end
+	end
 	local pr = getProfile()
-	local e = pr and pr.Evolutions
+	return pr and pr[key]
+end
+
+local function doAttack()
+	if CombatController then
+		pcall(function()
+			CombatController:Attack()
+		end)
+	end
+end
+
+local function playerEvolutions()
+	local e = dataGet("Evolutions")
 	return type(e) == "number" and e or 0
 end
 
@@ -348,9 +398,29 @@ local function setGameAutoAttack(on)
 end
 
 local function bestStageNum()
-	local pr = getProfile()
-	local b = pr and (pr.BestStage or pr.Stage)
+	local b = dataGet("BestStage") or dataGet("Stage")
 	return (type(b) == "number" and b > 0) and b or 1
+end
+
+local function stageCFrame(n)
+	if not Maps then
+		return nil
+	end
+	local ok, folder = pcall(function()
+		return Maps.StageFolder(n)
+	end)
+	if not (ok and typeof(folder) == "Instance") then
+		return nil
+	end
+	local cf = folder:GetAttribute("ZoneCFrame")
+	if typeof(cf) == "CFrame" then
+		return cf
+	end
+	local zone = folder:FindFirstChild("EnemyZone", true) or folder:FindFirstChildWhichIsA("BasePart", true)
+	if zone and zone:IsA("BasePart") then
+		return zone.CFrame
+	end
+	return nil
 end
 
 local function winPadFor(stage)
@@ -405,27 +475,32 @@ local function stagesStep()
 			uiNotify("Stage cleared -> stage " .. tostring(curTarget))
 		end
 	end
-	local pad = winPadFor(curTarget)
-	if not pad then
-		-- target not in the world (too high): fall back to best cleared
-		curTarget = math.max(1, bestStageNum())
-		pad = winPadFor(curTarget)
-		if not pad then
-			stats.status = "stage " .. tostring(curTarget) .. " pad not found"
+	local cf = stageCFrame(curTarget)
+	if not cf then
+		if CFG.StageMode ~= "manual" then
+			curTarget = math.max(1, bestStageNum())
+			cf = stageCFrame(curTarget)
+		end
+		if not cf then
+			stats.status = "stage " .. tostring(curTarget) .. " has no map data"
 			return
 		end
 	end
-	-- drop into the stage's fight zone
-	if (root.Position - pad.Position).Magnitude > 55 then
-		root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 4, -9))
+	-- teleport into the stage zone (streams the area in)
+	if (root.Position - cf.Position).Magnitude > 60 then
+		root.CFrame = cf + Vector3.new(0, 5, 0)
 		stageSince = os.clock()
 		bankTick = os.clock()
 	end
 	stats.status = "fighting stage " .. tostring(curTarget)
-	-- step on the pad every few seconds to bank the Win once it's cleared
+	doAttack()
+	-- once the pad streams in near us, step on it to bank the Win
 	if os.clock() - bankTick > 4 then
 		bankTick = os.clock()
-		root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 3, 0))
+		local pad = winPadFor(curTarget)
+		if pad then
+			root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 3, 0))
+		end
 	end
 	-- stalling too long: drop a stage to a beatable one
 	if os.clock() - stageSince > CFG.GiveUp then
@@ -655,6 +730,15 @@ task.spawn(function()
 	end
 end)
 
+task.spawn(function()
+	while running do
+		task.wait(0.12)
+		if CombatController and (CFG.AutoAttack or CFG.AutoStages) then
+			doAttack()
+		end
+	end
+end)
+
 -- fly lifecycle on toggle handled by setters in GUI via startFly/stopFly
 
 -- ========================= teleport =========================
@@ -695,6 +779,12 @@ local function chamberByNumber(n)
 end
 
 local function tpStage(n)
+	local cf = stageCFrame(n)
+	local root = hrp()
+	if cf and root then
+		root.CFrame = cf + Vector3.new(0, 5, 0)
+		return true, "stage " .. n
+	end
 	local pad = winPadFor(n)
 	if tpToPart(pad, 4) then
 		return true, "stage " .. n
