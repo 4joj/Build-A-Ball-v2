@@ -68,7 +68,6 @@ local CFG = {
 	AutoStages = false,
 	StageMode = "best",
 	ManualStage = 1,
-	RotateStages = 3,
 	GiveUp = 90,
 	GodMode = false,
 	AutoRaid = false,
@@ -175,6 +174,7 @@ pcall(function()
 end)
 
 local profileCache, profileAt = nil, -999
+local clearedFlag = false
 local function getProfile()
 	if profileCache and os.clock() - profileAt < 10 then
 		return profileCache
@@ -191,6 +191,9 @@ do
 	if dc and dc:IsA("RemoteEvent") then
 		table.insert(connections, dc.OnClientEvent:Connect(function(k, v)
 			if profileCache and type(k) == "string" then
+				if (k == "BestStage" or k == "Wins") and type(v) == "number" and type(profileCache[k]) == "number" and v > profileCache[k] then
+					clearedFlag = true
+				end
 				profileCache[k] = v
 			end
 		end))
@@ -350,23 +353,6 @@ local function bestStageNum()
 	return (type(b) == "number" and b > 0) and b or 1
 end
 
-local stageList, stageIdx, stageSince, bankTick = {}, 1, 0, 0
-
-local function rebuildStageList()
-	stageList = {}
-	if CFG.StageMode == "manual" then
-		stageList = { math.max(1, CFG.ManualStage) }
-	else
-		local best = bestStageNum()
-		for st = best, math.max(1, best - CFG.RotateStages + 1), -1 do
-			table.insert(stageList, st)
-		end
-	end
-	if #stageList == 0 then
-		stageList = { 1 }
-	end
-end
-
 local function winPadFor(stage)
 	for _, pad in ipairs(CollectionService:GetTagged("VenomWinPad")) do
 		if pad:GetAttribute("Stage") == stage then
@@ -382,38 +368,73 @@ local function winPadFor(stage)
 	return nil
 end
 
+local curTarget, stageSince, bankTick = nil, 0, 0
+
+local function targetStage()
+	if CFG.StageMode == "manual" then
+		return math.max(1, CFG.ManualStage)
+	end
+	return math.max(1, bestStageNum() + 1)
+end
+
+local function rebuildStageList()
+	curTarget = nil
+end
+
 local function stagesStep()
 	setGameAutoAttack(true)
-	if #stageList == 0 then
-		rebuildStageList()
-	end
-	stageIdx = ((stageIdx - 1) % #stageList) + 1
-	local target = stageList[stageIdx]
-	local pad = winPadFor(target)
 	local root = hrp()
-	if not (pad and root) then
-		stats.status = "stage " .. tostring(target) .. " pad not found"
+	if not root then
 		return
 	end
-	-- stand in the stage's fight zone just off the pad
+	if curTarget == nil then
+		curTarget = targetStage()
+		stageSince = os.clock()
+		bankTick = 0
+	end
+	-- a stage just cleared: climb to the next one
+	if clearedFlag then
+		clearedFlag = false
+		stats.cleared = (stats.cleared or 0) + 1
+		if CFG.StageMode ~= "manual" then
+			curTarget = targetStage()
+		end
+		stageSince = os.clock()
+		bankTick = 0
+		if uiNotify then
+			uiNotify("Stage cleared -> stage " .. tostring(curTarget))
+		end
+	end
+	local pad = winPadFor(curTarget)
+	if not pad then
+		-- target not in the world (too high): fall back to best cleared
+		curTarget = math.max(1, bestStageNum())
+		pad = winPadFor(curTarget)
+		if not pad then
+			stats.status = "stage " .. tostring(curTarget) .. " pad not found"
+			return
+		end
+	end
+	-- drop into the stage's fight zone
 	if (root.Position - pad.Position).Magnitude > 55 then
 		root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 4, -9))
 		stageSince = os.clock()
 		bankTick = os.clock()
 	end
-	stats.status = "fighting stage " .. tostring(target)
-	-- every few seconds, step on the pad to bank the Win (only counts if cleared)
+	stats.status = "fighting stage " .. tostring(curTarget)
+	-- step on the pad every few seconds to bank the Win once it's cleared
 	if os.clock() - bankTick > 4 then
 		bankTick = os.clock()
 		root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 3, 0))
 	end
-	-- give up and rotate to the next stage
+	-- stalling too long: drop a stage to a beatable one
 	if os.clock() - stageSince > CFG.GiveUp then
-		stageIdx = (stageIdx % #stageList) + 1
+		if CFG.StageMode ~= "manual" then
+			curTarget = math.max(1, curTarget - 1)
+		end
 		stageSince = os.clock()
-		rebuildStageList()
 		if uiNotify then
-			uiNotify("Rotating to stage " .. tostring(stageList[stageIdx]))
+			uiNotify("Stage stalling -> stage " .. tostring(curTarget))
 		end
 	end
 end
@@ -1361,14 +1382,6 @@ local function buildMenu()
 		return "Only used in Manual mode"
 	end, function(d)
 		CFG.ManualStage = math.clamp(CFG.ManualStage + d, 1, 50)
-		rebuildStageList()
-	end)
-	stepper(pages.farm, 9, "Rotate stages", function()
-		return tostring(CFG.RotateStages)
-	end, function()
-		return "How many stages to cycle"
-	end, function(d)
-		CFG.RotateStages = math.clamp(CFG.RotateStages + d, 1, 10)
 		rebuildStageList()
 	end)
 	stepper(pages.farm, 10, "Give up after", function()
