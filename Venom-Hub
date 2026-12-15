@@ -1,0 +1,1504 @@
+--[[ Venom Hub | +1 Venom Evolution | made by 1xjo | discord: 1xjo ]]
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+local running = true
+local connections = {}
+
+local Remotes = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:WaitForChild("Remotes", 10)
+
+local function R(name)
+	return Remotes and Remotes:FindFirstChild(name)
+end
+
+local function fireEvent(name, ...)
+	local r = R(name)
+	if r and r:IsA("RemoteEvent") then
+		local args = table.pack(...)
+		pcall(function()
+			r:FireServer(table.unpack(args, 1, args.n))
+		end)
+		return true
+	end
+	return false
+end
+
+local function invoke(name, ...)
+	local r = R(name)
+	if r and r:IsA("RemoteFunction") then
+		local args = table.pack(...)
+		local ok, res = pcall(function()
+			return r:InvokeServer(table.unpack(args, 1, args.n))
+		end)
+		return ok, res
+	end
+	return false, "no remote"
+end
+
+local function char()
+	return LocalPlayer.Character
+end
+local function hum()
+	local c = char()
+	return c and c:FindFirstChildOfClass("Humanoid")
+end
+local function hrp()
+	local c = char()
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local CFG = {
+	AutoTrain = false,
+	ChamberForce = 0,
+	AutoEvolve = false,
+	AutoAttack = false,
+	AutoStages = false,
+	GodMode = false,
+	EvolveEvery = 3,
+
+	WalkSpeedOn = false,
+	WalkSpeed = 40,
+	JumpPowerOn = false,
+	JumpPower = 80,
+	InfiniteJump = false,
+	Noclip = false,
+	FlyOn = false,
+	FlySpeed = 60,
+	AntiAfk = true,
+
+	AutoQuests = false,
+
+	AutoSave = true,
+	AutoStart = false,
+	Theme = "venom",
+	MenuKeyName = "RightControl",
+	MenuKey = Enum.KeyCode.RightControl,
+}
+
+local CONFIG_FILE = "VenomHub_config.json"
+local CFG_DEFAULTS = {}
+for k, v in pairs(CFG) do
+	local t = type(v)
+	if t == "boolean" or t == "number" or t == "string" then
+		CFG_DEFAULTS[k] = v
+	end
+end
+local canFile = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+
+local function saveConfig()
+	if not canFile then
+		return false, "executor has no writefile"
+	end
+	local out = {}
+	for k in pairs(CFG_DEFAULTS) do
+		out[k] = CFG[k]
+	end
+	local ok, err = pcall(function()
+		writefile(CONFIG_FILE, HttpService:JSONEncode(out))
+	end)
+	return ok, ok and ("saved to " .. CONFIG_FILE) or tostring(err)
+end
+
+local function loadConfig()
+	if not canFile then
+		return false, "executor has no readfile"
+	end
+	local okE, exists = pcall(isfile, CONFIG_FILE)
+	if not (okE and exists) then
+		return false, "no saved config yet"
+	end
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(readfile(CONFIG_FILE))
+	end)
+	if not ok or type(data) ~= "table" then
+		return false, "config file unreadable"
+	end
+	local n = 0
+	for k, v in pairs(data) do
+		if CFG_DEFAULTS[k] ~= nil and type(v) == type(CFG_DEFAULTS[k]) then
+			CFG[k] = v
+			n += 1
+		end
+	end
+	return true, "loaded " .. n .. " settings"
+end
+
+local function resetConfig()
+	for k, v in pairs(CFG_DEFAULTS) do
+		CFG[k] = v
+	end
+end
+
+local _, bootMsg = loadConfig()
+CFG.MenuKey = Enum.KeyCode[CFG.MenuKeyName] or Enum.KeyCode.RightControl
+
+local stats = { evolves = 0, trained = 0, status = "idle" }
+local uiNotify
+
+print("[VenomHub] " .. (type(identifyexecutor) == "function" and select(1, identifyexecutor()) or "executor")
+	.. " | Remotes " .. (Remotes and "ok" or "MISSING")
+	.. " | Evolve " .. (R("Evolve") and "ok" or "no")
+	.. " | Train " .. (R("Train") and "ok" or "no")
+	.. " | Settings " .. (R("Settings") and "ok" or "no"))
+print("[VenomHub] made by 1xjo | discord: 1xjo")
+
+-- ========================= feature logic =========================
+
+local Training
+pcall(function()
+	local shared = ReplicatedStorage:FindFirstChild("Shared")
+	local cfg = shared and shared:FindFirstChild("Config")
+	local t = cfg and cfg:FindFirstChild("Training")
+	if t and t:IsA("ModuleScript") then
+		Training = require(t)
+	end
+end)
+
+local profileCache, profileAt = nil, -999
+local function getProfile()
+	if profileCache and os.clock() - profileAt < 10 then
+		return profileCache
+	end
+	local ok, data = invoke("GetData")
+	if ok and type(data) == "table" then
+		profileCache = data
+		profileAt = os.clock()
+	end
+	return profileCache
+end
+do
+	local dc = R("DataChanged")
+	if dc and dc:IsA("RemoteEvent") then
+		table.insert(connections, dc.OnClientEvent:Connect(function(k, v)
+			if profileCache and type(k) == "string" then
+				profileCache[k] = v
+			end
+		end))
+	end
+end
+local function playerEvolutions()
+	local pr = getProfile()
+	local e = pr and pr.Evolutions
+	return type(e) == "number" and e or 0
+end
+
+local inGroup = false
+local ownsPass = {}
+task.spawn(function()
+	local gid = (Training and Training.GroupId) or 792117115
+	pcall(function()
+		inGroup = LocalPlayer:IsInGroup(gid)
+	end)
+	if Training and Training.Chambers then
+		local MarketplaceService = game:GetService("MarketplaceService")
+		for _, c in ipairs(Training.Chambers) do
+			local u = c.unlock
+			if u and u.kind == "pass" and type(u.pass) == "number" and u.pass > 0 and ownsPass[u.pass] == nil then
+				local ok, res = pcall(function()
+					return MarketplaceService:UserOwnsGamePassAsync(LocalPlayer.UserId, u.pass)
+				end)
+				ownsPass[u.pass] = ok and res or false
+				task.wait(0.3)
+			end
+		end
+	end
+end)
+
+local function chamberUsable(idx)
+	local cfg = Training and Training.Chambers and Training.Chambers[idx]
+	if not Training then
+		return idx == 1
+	end
+	if not cfg then
+		return false
+	end
+	local u = cfg.unlock
+	if not u or u.kind == "free" then
+		return true
+	end
+	if u.kind == "evolves" then
+		return playerEvolutions() >= (u.value or 0)
+	end
+	if u.kind == "group" then
+		return inGroup
+	end
+	if u.kind == "pass" then
+		return ownsPass[u.pass] == true
+	end
+	return false
+end
+
+local function chamberPad(m)
+	if m:IsA("BasePart") then
+		return m.CFrame
+	end
+	local pad = m:FindFirstChild("Pad", true)
+	if pad and pad:IsA("BasePart") then
+		return pad.CFrame
+	end
+	local ok, cf = pcall(function()
+		return m:GetPivot()
+	end)
+	if ok then
+		return cf
+	end
+	local part = m:FindFirstChildWhichIsA("BasePart", true)
+	return part and part.CFrame
+end
+
+local function bestChamber()
+	local best, bestMult, bestIdx
+	local lowest, lowIdx
+	for _, m in ipairs(CollectionService:GetTagged("SoundChamber")) do
+		local idx = m:GetAttribute("Chamber")
+		if type(idx) == "number" then
+			if lowIdx == nil or idx < lowIdx then
+				lowest, lowIdx = m, idx
+			end
+			if CFG.ChamberForce > 0 then
+				if idx == CFG.ChamberForce then
+					return m, idx
+				end
+			elseif chamberUsable(idx) then
+				local cfg = Training and Training.Chambers and Training.Chambers[idx]
+				local mult = (cfg and cfg.mult) or idx
+				if bestMult == nil or mult > bestMult then
+					best, bestMult, bestIdx = m, mult, idx
+				end
+			end
+		end
+	end
+	if best then
+		return best, bestIdx
+	end
+	if CFG.ChamberForce == 0 then
+		return lowest, lowIdx
+	end
+	return nil, nil
+end
+
+local joinedChamber = nil
+
+local function trainStep()
+	local root = hrp()
+	if not root then
+		return
+	end
+	local m, n = bestChamber()
+	if not m then
+		stats.status = CFG.ChamberForce > 0 and "forced chamber not found" or "no chamber found"
+		return
+	end
+	local cf = chamberPad(m)
+	if not cf then
+		return
+	end
+	local target = cf.Position + Vector3.new(0, 3.5, 0)
+	if (root.Position - target).Magnitude > 5 then
+		root.CFrame = CFrame.new(target) * (root.CFrame - root.CFrame.Position)
+	end
+	if joinedChamber ~= n then
+		joinedChamber = n
+		fireEvent("Train", "Joined")
+	end
+	stats.status = "training on chamber " .. tostring(n)
+	stats.trained += 1
+end
+
+local lastEvolve = 0
+local function evolveStep()
+	if os.clock() - lastEvolve < CFG.EvolveEvery then
+		return
+	end
+	lastEvolve = os.clock()
+	local ok, res = invoke("Evolve")
+	if ok and res then
+		stats.evolves += 1
+		if uiNotify then
+			uiNotify("Evolved")
+		end
+	end
+end
+
+local function setGameAutoAttack(on)
+	fireEvent("Settings", "Set", "AutoAttack", on and true or false)
+end
+
+local function stagesStep()
+	setGameAutoAttack(true)
+	local root = hrp()
+	if not root then
+		return
+	end
+	local nearest, nd
+	for _, pad in ipairs(CollectionService:GetTagged("VenomWinPad")) do
+		local p = pad:IsA("BasePart") and pad or pad:FindFirstChildWhichIsA("BasePart", true)
+		if p then
+			local d = (p.Position - root.Position).Magnitude
+			if nd == nil or d < nd then
+				nearest, nd = p, d
+			end
+		end
+	end
+	if nearest and nd and nd < 500 then
+		stats.status = "clearing stage"
+	else
+		stats.status = "fighting (auto-attack)"
+	end
+end
+
+-- player mods
+local noclipConns = {}
+local function setNoclip(on)
+	if on then
+		local c = char()
+		if c then
+			for _, p in ipairs(c:GetDescendants()) do
+				if p:IsA("BasePart") then
+					p.CanCollide = false
+				end
+			end
+		end
+	end
+end
+
+local flyBodyVel, flyBodyGyro
+local function stopFly()
+	if flyBodyVel then
+		flyBodyVel:Destroy()
+		flyBodyVel = nil
+	end
+	if flyBodyGyro then
+		flyBodyGyro:Destroy()
+		flyBodyGyro = nil
+	end
+end
+
+local function startFly()
+	local root = hrp()
+	if not root then
+		return
+	end
+	stopFly()
+	flyBodyVel = Instance.new("BodyVelocity")
+	flyBodyVel.MaxForce = Vector3.new(1, 1, 1) * 9e9
+	flyBodyVel.Velocity = Vector3.zero
+	flyBodyVel.Parent = root
+	flyBodyGyro = Instance.new("BodyGyro")
+	flyBodyGyro.MaxTorque = Vector3.new(1, 1, 1) * 9e9
+	flyBodyGyro.P = 9e4
+	flyBodyGyro.CFrame = root.CFrame
+	flyBodyGyro.Parent = root
+end
+
+local flyKeys = {}
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gpe)
+	if gpe then
+		return
+	end
+	flyKeys[input.KeyCode] = true
+	if input.KeyCode == CFG.MenuKey then
+		-- handled in GUI
+	end
+	if CFG.InfiniteJump and input.KeyCode == Enum.KeyCode.Space then
+		local h = hum()
+		if h then
+			h:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end
+end))
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+	flyKeys[input.KeyCode] = nil
+end))
+
+local function flyStep()
+	if not (CFG.FlyOn and flyBodyVel and flyBodyGyro) then
+		return
+	end
+	local cam = Workspace.CurrentCamera
+	local root = hrp()
+	if not (cam and root) then
+		return
+	end
+	local dir = Vector3.zero
+	local look = cam.CFrame.LookVector
+	local right = cam.CFrame.RightVector
+	if flyKeys[Enum.KeyCode.W] then
+		dir += look
+	end
+	if flyKeys[Enum.KeyCode.S] then
+		dir -= look
+	end
+	if flyKeys[Enum.KeyCode.D] then
+		dir += right
+	end
+	if flyKeys[Enum.KeyCode.A] then
+		dir -= right
+	end
+	if flyKeys[Enum.KeyCode.Space] then
+		dir += Vector3.new(0, 1, 0)
+	end
+	if flyKeys[Enum.KeyCode.LeftShift] then
+		dir -= Vector3.new(0, 1, 0)
+	end
+	if dir.Magnitude > 0 then
+		dir = dir.Unit * CFG.FlySpeed
+	end
+	flyBodyVel.Velocity = dir
+	flyBodyGyro.CFrame = cam.CFrame
+end
+
+-- anti-afk
+do
+	local okVU, VirtualUser = pcall(function()
+		return game:GetService("VirtualUser")
+	end)
+	table.insert(connections, LocalPlayer.Idled:Connect(function()
+		if not CFG.AntiAfk then
+			return
+		end
+		if okVU and VirtualUser then
+			pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.new())
+			end)
+		end
+	end))
+end
+
+-- rewards (best-effort: args not fully verified from client dump)
+local lastQuest = 0
+local function questStep()
+	if os.clock() - lastQuest < 20 then
+		return
+	end
+	lastQuest = os.clock()
+	invoke("QuestClaim")
+end
+
+local function redeemCode(code)
+	if type(code) ~= "string" or code == "" then
+		return false, "empty"
+	end
+	local ok, res = invoke("RedeemCode", code)
+	return ok, ok and (tostring(res) ~= "false" and "redeemed" or "invalid/used") or "failed"
+end
+
+-- character respawn hookup for player mods
+local function applyCharacter(c)
+	joinedChamber = nil
+	stopFly()
+	task.wait(0.3)
+	if CFG.FlyOn then
+		startFly()
+	end
+end
+table.insert(connections, LocalPlayer.CharacterAdded:Connect(applyCharacter))
+
+-- main loops
+RunService.Heartbeat:Connect(function()
+	if not running then
+		return
+	end
+	local h = hum()
+	if h then
+		if CFG.WalkSpeedOn then
+			h.WalkSpeed = CFG.WalkSpeed
+		end
+		if CFG.JumpPowerOn then
+			h.UseJumpPower = true
+			h.JumpPower = CFG.JumpPower
+		end
+		if CFG.GodMode then
+			h.Health = h.MaxHealth
+		end
+	end
+	if CFG.Noclip then
+		setNoclip(true)
+	end
+	flyStep()
+end)
+
+task.spawn(function()
+	while running do
+		task.wait(0.4)
+		if CFG.AutoTrain and not (CFG.AutoStages) then
+			trainStep()
+		end
+		if CFG.AutoEvolve then
+			evolveStep()
+		end
+		if CFG.AutoStages then
+			stagesStep()
+		elseif CFG.AutoAttack then
+			setGameAutoAttack(true)
+		end
+		if CFG.AutoQuests then
+			questStep()
+		end
+	end
+end)
+
+-- fly lifecycle on toggle handled by setters in GUI via startFly/stopFly
+
+-- ========================= GUI =========================
+
+local function buildMenu()
+	local THEMES = {
+		venom = {
+			bg = Color3.fromRGB(16, 14, 22),
+			side = Color3.fromRGB(21, 18, 30),
+			surface = Color3.fromRGB(28, 24, 40),
+			surface2 = Color3.fromRGB(40, 34, 56),
+			line = Color3.fromRGB(56, 48, 78),
+			text = Color3.fromRGB(244, 240, 252),
+			sub = Color3.fromRGB(154, 144, 178),
+			accent = Color3.fromRGB(150, 70, 255),
+			accent2 = Color3.fromRGB(236, 64, 120),
+			track = Color3.fromRGB(58, 50, 80),
+			onAccent = Color3.fromRGB(255, 255, 255),
+			ok = Color3.fromRGB(96, 222, 156),
+			warn = Color3.fromRGB(255, 196, 104),
+			err = Color3.fromRGB(255, 104, 118),
+			idle = Color3.fromRGB(110, 102, 130),
+		},
+		midnight = {
+			bg = Color3.fromRGB(13, 16, 26),
+			side = Color3.fromRGB(17, 21, 34),
+			surface = Color3.fromRGB(23, 28, 44),
+			surface2 = Color3.fromRGB(32, 39, 60),
+			line = Color3.fromRGB(44, 52, 78),
+			text = Color3.fromRGB(236, 241, 255),
+			sub = Color3.fromRGB(136, 148, 184),
+			accent = Color3.fromRGB(96, 146, 255),
+			accent2 = Color3.fromRGB(80, 220, 255),
+			track = Color3.fromRGB(48, 56, 82),
+			onAccent = Color3.fromRGB(255, 255, 255),
+			ok = Color3.fromRGB(96, 222, 156),
+			warn = Color3.fromRGB(255, 196, 104),
+			err = Color3.fromRGB(255, 104, 118),
+			idle = Color3.fromRGB(100, 110, 140),
+		},
+	}
+	local THEME_ORDER = { "venom", "midnight" }
+	local T = THEMES[CFG.Theme] or THEMES.venom
+
+	local okHui, hui = pcall(function()
+		return gethui and gethui()
+	end)
+	for _, holder in ipairs({ LocalPlayer:FindFirstChild("PlayerGui"), okHui and hui or nil }) do
+		if typeof(holder) == "Instance" then
+			local old = holder:FindFirstChild("VenomHubGUI")
+			if old then
+				old:Destroy()
+			end
+		end
+	end
+	local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+	local function new(class, props, parent)
+		local inst = Instance.new(class)
+		for k, v in pairs(props) do
+			inst[k] = v
+		end
+		inst.Parent = parent
+		return inst
+	end
+	local function corner(inst, r)
+		return new("UICorner", { CornerRadius = UDim.new(0, r) }, inst)
+	end
+	local function stroke(inst, color, thickness, transparency)
+		return new("UIStroke", {
+			Color = color,
+			Thickness = thickness or 1,
+			Transparency = transparency or 0,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+			LineJoinMode = Enum.LineJoinMode.Round,
+		}, inst)
+	end
+	local function tween(inst, props, t, style)
+		TweenService:Create(inst, TweenInfo.new(t or 0.18, style or Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props):Play()
+	end
+	local function label(parent, text, size, font, color, props)
+		local l = new("TextLabel", {
+			BackgroundTransparency = 1,
+			Text = text,
+			TextSize = size,
+			Font = font,
+			TextColor3 = color,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}, parent)
+		if props then
+			for k, v in pairs(props) do
+				l[k] = v
+			end
+		end
+		return l
+	end
+	local function hoverable(btn, base, over)
+		table.insert(connections, btn.MouseEnter:Connect(function()
+			tween(btn, { BackgroundColor3 = over })
+		end))
+		table.insert(connections, btn.MouseLeave:Connect(function()
+			tween(btn, { BackgroundColor3 = base })
+		end))
+	end
+
+	local W, H = 560, 400
+	local TOP_H, SIDE_W, FOOT_H = 46, 148, 30
+
+	local gui = new("ScreenGui", {
+		Name = "VenomHubGUI",
+		ResetOnSpawn = false,
+		DisplayOrder = 999,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		IgnoreGuiInset = true,
+	})
+	gui.Parent = (okHui and typeof(hui) == "Instance" and hui) or PlayerGui
+
+	local root = new("Frame", {
+		Name = "Root",
+		Size = UDim2.fromOffset(W, H),
+		Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2),
+		BackgroundTransparency = 1,
+	}, gui)
+	local rootScale = new("UIScale", { Scale = 0.92 }, root)
+
+	for _, spec in ipairs({ { 20, 0.985 }, { 11, 0.965 } }) do
+		local sh = new("Frame", {
+			Size = UDim2.new(1, spec[1] * 2, 1, spec[1] * 2),
+			Position = UDim2.fromOffset(-spec[1], -spec[1] + 5),
+			BackgroundColor3 = Color3.new(0, 0, 0),
+			BackgroundTransparency = spec[2],
+			BorderSizePixel = 0,
+		}, root)
+		corner(sh, 18 + spec[1])
+	end
+
+	local main = new("Frame", {
+		Name = "Main",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+	}, root)
+	corner(main, 18)
+	new("UIGradient", { Color = ColorSequence.new(T.bg:Lerp(T.accent, 0.05), T.bg), Rotation = 90 }, main)
+	stroke(main, T.accent, 2, 0.1)
+
+	local topBar = new("Frame", {
+		Name = "TopBar",
+		Size = UDim2.new(1, 0, 0, TOP_H + 20),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		ZIndex = 0,
+	}, main)
+	corner(topBar, 18)
+	new("UIGradient", { Color = ColorSequence.new(T.accent:Lerp(T.bg, 0.68), T.side), Rotation = 0 }, topBar)
+	local headerDivider = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 1),
+		Position = UDim2.fromOffset(0, TOP_H - 1),
+		BackgroundColor3 = T.line,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, topBar)
+
+	local logo = new("Frame", {
+		Size = UDim2.fromOffset(30, 30),
+		Position = UDim2.fromOffset(12, 8),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, topBar)
+	corner(logo, 9)
+	new("UIGradient", { Color = ColorSequence.new(T.accent, T.accent2), Rotation = 45 }, logo)
+	label(logo, "V", 18, Enum.Font.GothamBlack, T.onAccent, {
+		Size = UDim2.fromScale(1, 1),
+		TextXAlignment = Enum.TextXAlignment.Center,
+		ZIndex = 4,
+	})
+	label(topBar, "VENOM HUB", 15, Enum.Font.GothamBlack, T.text, {
+		Position = UDim2.fromOffset(50, 7),
+		Size = UDim2.fromOffset(200, 18),
+		ZIndex = 3,
+	})
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo", 10, Enum.Font.GothamMedium, T.sub, {
+		Position = UDim2.fromOffset(50, 26),
+		Size = UDim2.fromOffset(220, 12),
+		ZIndex = 3,
+	})
+
+	local pill = new("Frame", {
+		Size = UDim2.fromOffset(92, 22),
+		Position = UDim2.new(1, -176, 0, 12),
+		BackgroundColor3 = T.surface,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, topBar)
+	corner(pill, 11)
+	local pillStroke = stroke(pill, T.line, 1, 0)
+	local pillDot = new("Frame", {
+		Size = UDim2.fromOffset(8, 8),
+		Position = UDim2.fromOffset(11, 7),
+		BackgroundColor3 = T.idle,
+		BorderSizePixel = 0,
+		ZIndex = 4,
+	}, pill)
+	corner(pillDot, 4)
+	local pillText = label(pill, "IDLE", 10, Enum.Font.GothamBold, T.sub, {
+		Position = UDim2.fromOffset(25, 0),
+		Size = UDim2.new(1, -30, 1, 0),
+		ZIndex = 4,
+	})
+
+	local function topButton(text, xFromRight, hoverColor)
+		local b = new("TextButton", {
+			Size = UDim2.fromOffset(26, 26),
+			Position = UDim2.new(1, xFromRight, 0, 10),
+			BackgroundColor3 = T.surface,
+			AutoButtonColor = false,
+			Text = text,
+			TextSize = 13,
+			Font = Enum.Font.GothamBold,
+			TextColor3 = T.sub,
+			ZIndex = 3,
+		}, topBar)
+		corner(b, 8)
+		stroke(b, T.line, 1, 0)
+		table.insert(connections, b.MouseEnter:Connect(function()
+			tween(b, { BackgroundColor3 = hoverColor, TextColor3 = T.text })
+		end))
+		table.insert(connections, b.MouseLeave:Connect(function()
+			tween(b, { BackgroundColor3 = T.surface, TextColor3 = T.sub })
+		end))
+		return b
+	end
+	local minimize = topButton("–", -74, T.surface2)
+	local close = topButton("", -40, T.err:Lerp(T.surface, 0.4))
+	local closeLines = {}
+	for _, rot in ipairs({ 45, -45 }) do
+		local ln = new("Frame", {
+			Size = UDim2.fromOffset(12, 2),
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Rotation = rot,
+			BackgroundColor3 = T.sub,
+			BorderSizePixel = 0,
+			ZIndex = 4,
+		}, close)
+		corner(ln, 1)
+		table.insert(closeLines, ln)
+	end
+	table.insert(connections, close.MouseEnter:Connect(function()
+		for _, ln in ipairs(closeLines) do
+			tween(ln, { BackgroundColor3 = Color3.new(1, 1, 1) })
+		end
+	end))
+	table.insert(connections, close.MouseLeave:Connect(function()
+		for _, ln in ipairs(closeLines) do
+			tween(ln, { BackgroundColor3 = T.sub })
+		end
+	end))
+
+	local sidebar = new("Frame", {
+		Name = "Sidebar",
+		Size = UDim2.new(0, SIDE_W, 1, -TOP_H),
+		Position = UDim2.fromOffset(0, TOP_H),
+		BackgroundColor3 = T.side,
+		BorderSizePixel = 0,
+	}, main)
+	corner(sidebar, 18)
+	new("Frame", {
+		Size = UDim2.new(0, 1, 1, 0),
+		Position = UDim2.new(1, -1, 0, 0),
+		BackgroundColor3 = T.line,
+		BorderSizePixel = 0,
+	}, sidebar)
+
+	local content = new("Frame", {
+		Name = "Content",
+		Size = UDim2.new(1, -SIDE_W, 1, -TOP_H - FOOT_H),
+		Position = UDim2.fromOffset(SIDE_W, TOP_H),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+	}, main)
+
+	local footer = new("Frame", {
+		Name = "Footer",
+		Size = UDim2.new(1, -SIDE_W, 0, FOOT_H),
+		Position = UDim2.new(0, SIDE_W, 1, -FOOT_H),
+		BackgroundColor3 = T.side,
+		BorderSizePixel = 0,
+	}, main)
+	corner(footer, 18)
+	new("Frame", {
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = T.line,
+		BorderSizePixel = 0,
+	}, footer)
+	local dot = new("Frame", {
+		Size = UDim2.fromOffset(8, 8),
+		Position = UDim2.fromOffset(14, 11),
+		BackgroundColor3 = T.idle,
+		BorderSizePixel = 0,
+	}, footer)
+	corner(dot, 4)
+	local statusText = label(footer, "Idle", 11, Enum.Font.GothamBold, T.text, {
+		Position = UDim2.fromOffset(30, 0),
+		Size = UDim2.new(1, -40, 1, 0),
+	})
+
+	local toast = new("Frame", {
+		Size = UDim2.fromOffset(210, 30),
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -14, 1, 40),
+		BackgroundColor3 = T.surface2,
+		BorderSizePixel = 0,
+		ZIndex = 20,
+	}, content)
+	corner(toast, 10)
+	stroke(toast, T.accent, 1, 0.4)
+	local toastText = label(toast, "", 11, Enum.Font.GothamMedium, T.text, {
+		Position = UDim2.fromOffset(12, 0),
+		Size = UDim2.new(1, -24, 1, 0),
+		ZIndex = 21,
+	})
+	local toastSeq = 0
+	local function notify(text)
+		toastSeq += 1
+		local mine = toastSeq
+		toastText.Text = text
+		tween(toast, { Position = UDim2.new(1, -14, 1, -12) }, 0.3, Enum.EasingStyle.Back)
+		task.delay(2.2, function()
+			if mine == toastSeq and toast.Parent then
+				tween(toast, { Position = UDim2.new(1, -14, 1, 40) }, 0.25)
+			end
+		end)
+	end
+	uiNotify = notify
+
+	local TAB_ORDER = { "farm", "player", "rewards", "config" }
+	local TAB_INFO = {
+		farm = { "Farm", "Train, evolve, stages" },
+		player = { "Player", "Speed, fly, noclip" },
+		rewards = { "Rewards", "Quests and codes" },
+		config = { "Config", "Save, theme, hide key" },
+	}
+	local pages, tabs = {}, {}
+	local rowPainters, stepperRefresh = {}, {}
+	local currentTab
+
+	local indicator = new("Frame", {
+		Size = UDim2.new(1, -16, 0, 34),
+		Position = UDim2.fromOffset(8, 10),
+		BackgroundColor3 = T.accent,
+		BackgroundTransparency = 0.84,
+		BorderSizePixel = 0,
+	}, sidebar)
+	corner(indicator, 10)
+	new("Frame", {
+		Size = UDim2.fromOffset(3, 16),
+		Position = UDim2.new(0, 0, 0.5, -8),
+		BackgroundColor3 = T.accent,
+		BorderSizePixel = 0,
+	}, indicator)
+
+	local function makePage(key)
+		local info = TAB_INFO[key]
+		local page = new("ScrollingFrame", {
+			Name = "Page_" .. key,
+			Size = UDim2.fromScale(1, 1),
+			CanvasSize = UDim2.new(),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			ScrollBarThickness = 3,
+			ScrollBarImageColor3 = T.accent,
+			ScrollingDirection = Enum.ScrollingDirection.Y,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			Visible = false,
+		}, content)
+		new("UIPadding", {
+			PaddingTop = UDim.new(0, 14),
+			PaddingBottom = UDim.new(0, 14),
+			PaddingLeft = UDim.new(0, 14),
+			PaddingRight = UDim.new(0, 14),
+		}, page)
+		new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 10) }, page)
+		local head = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, LayoutOrder = 0 }, page)
+		label(head, info[1], 17, Enum.Font.GothamBlack, T.text, { Size = UDim2.new(1, 0, 0, 20) })
+		label(head, info[2], 11, Enum.Font.GothamMedium, T.sub, {
+			Position = UDim2.fromOffset(0, 20),
+			Size = UDim2.new(1, 0, 0, 14),
+		})
+		pages[key] = page
+		return page
+	end
+
+	local function selectTab(key)
+		if currentTab == key then
+			return
+		end
+		currentTab = key
+		for i, k in ipairs(TAB_ORDER) do
+			local on = k == key
+			tween(tabs[k].text, { TextColor3 = on and T.text or T.sub })
+			if on then
+				tween(indicator, { Position = UDim2.fromOffset(8, 10 + (i - 1) * 38) }, 0.28)
+				local page = pages[k]
+				page.Position = UDim2.fromOffset(0, 14)
+				page.Visible = true
+				tween(page, { Position = UDim2.fromOffset(0, 0) }, 0.28)
+			else
+				pages[k].Visible = false
+			end
+		end
+	end
+
+	for i, key in ipairs(TAB_ORDER) do
+		local info = TAB_INFO[key]
+		local btn = new("TextButton", {
+			Size = UDim2.new(1, -16, 0, 34),
+			Position = UDim2.fromOffset(8, 10 + (i - 1) * 38),
+			BackgroundTransparency = 1,
+			AutoButtonColor = false,
+			Text = "",
+			ZIndex = 2,
+		}, sidebar)
+		local tx = label(btn, info[1], 12, Enum.Font.GothamBold, T.sub, {
+			Position = UDim2.fromOffset(16, 0),
+			Size = UDim2.new(1, -20, 1, 0),
+			ZIndex = 2,
+		})
+		tabs[key] = { button = btn, text = tx }
+		makePage(key)
+		table.insert(connections, btn.Activated:Connect(function()
+			selectTab(key)
+		end))
+	end
+
+	local userCard = new("Frame", {
+		Size = UDim2.new(1, -16, 0, 44),
+		Position = UDim2.new(0, 8, 1, -52),
+		BackgroundColor3 = T.surface,
+		BorderSizePixel = 0,
+	}, sidebar)
+	corner(userCard, 11)
+	stroke(userCard, T.line, 1, 0)
+	local avatar = new("ImageLabel", {
+		Size = UDim2.fromOffset(30, 30),
+		Position = UDim2.fromOffset(7, 7),
+		BackgroundColor3 = T.surface2,
+		Image = "rbxthumb://type=AvatarHeadShot&id=" .. LocalPlayer.UserId .. "&w=48&h=48",
+		BorderSizePixel = 0,
+	}, userCard)
+	corner(avatar, 15)
+	stroke(avatar, T.accent, 1, 0.3)
+	label(userCard, LocalPlayer.DisplayName, 11, Enum.Font.GothamBold, T.text, {
+		Position = UDim2.fromOffset(44, 7),
+		Size = UDim2.new(1, -50, 0, 14),
+	})
+	local hideHint = label(userCard, "hides menu  ·  by 1xjo", 9, Enum.Font.GothamMedium, T.sub, {
+		Position = UDim2.fromOffset(44, 22),
+		Size = UDim2.new(1, -50, 0, 12),
+	})
+
+	local function card(parent, order, height)
+		local f = new("Frame", {
+			Size = UDim2.new(1, 0, 0, height),
+			BackgroundColor3 = T.surface,
+			BorderSizePixel = 0,
+			LayoutOrder = order,
+		}, parent)
+		corner(f, 12)
+		stroke(f, T.line, 1, 0)
+		return f
+	end
+
+	local function toggleRow(page, order, flag, name, desc, onChange)
+		local f = new("TextButton", {
+			Size = UDim2.new(1, 0, 0, 52),
+			BackgroundColor3 = T.surface,
+			AutoButtonColor = false,
+			Text = "",
+			LayoutOrder = order,
+		}, page)
+		corner(f, 12)
+		local fStroke = stroke(f, T.line, 1, 0)
+		label(f, name, 12, Enum.Font.GothamBold, T.text, {
+			Position = UDim2.fromOffset(14, 10),
+			Size = UDim2.new(1, -70, 0, 16),
+		})
+		label(f, desc, 10, Enum.Font.GothamMedium, T.sub, {
+			Position = UDim2.fromOffset(14, 28),
+			Size = UDim2.new(1, -70, 0, 14),
+		})
+		local track = new("Frame", {
+			Size = UDim2.fromOffset(36, 20),
+			Position = UDim2.new(1, -48, 0.5, -10),
+			BackgroundColor3 = T.track,
+			BorderSizePixel = 0,
+		}, f)
+		corner(track, 10)
+		local knob = new("Frame", {
+			Size = UDim2.fromOffset(14, 14),
+			Position = UDim2.fromOffset(3, 3),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BorderSizePixel = 0,
+		}, track)
+		corner(knob, 7)
+		local function paint(animate)
+			local on = CFG[flag]
+			local g1 = { track, { BackgroundColor3 = on and T.accent or T.track } }
+			local g2 = { knob, { Position = on and UDim2.fromOffset(19, 3) or UDim2.fromOffset(3, 3) } }
+			local g3 = { fStroke, { Color = on and T.accent or T.line, Transparency = on and 0.4 or 0 } }
+			for _, g in ipairs({ g1, g2, g3 }) do
+				if animate then
+					tween(g[1], g[2], 0.2)
+				else
+					for k, v in pairs(g[2]) do
+						g[1][k] = v
+					end
+				end
+			end
+		end
+		paint(false)
+		table.insert(rowPainters, paint)
+		hoverable(f, T.surface, T.surface2)
+		table.insert(connections, f.Activated:Connect(function()
+			CFG[flag] = not CFG[flag]
+			paint(true)
+			if onChange then
+				onChange(CFG[flag])
+			end
+			if CFG.AutoSave then
+				saveConfig()
+			end
+			notify(name .. (CFG[flag] and " on" or " off"))
+		end))
+	end
+
+	local function smallButton(parent, text, primary, size, pos)
+		local base = primary and T.accent or T.surface2
+		local b = new("TextButton", {
+			Size = size,
+			Position = pos,
+			BackgroundColor3 = base,
+			AutoButtonColor = false,
+			Text = text,
+			Font = Enum.Font.GothamBold,
+			TextSize = 11,
+			TextColor3 = primary and T.onAccent or T.text,
+			BorderSizePixel = 0,
+		}, parent)
+		corner(b, 9)
+		hoverable(b, base, base:Lerp(Color3.new(1, 1, 1), 0.12))
+		return b
+	end
+
+	local function stepper(page, order, title, getText, describe, onBump)
+		local f = card(page, order, 56)
+		label(f, title, 12, Enum.Font.GothamBold, T.text, {
+			Position = UDim2.fromOffset(14, 11),
+			Size = UDim2.new(1, -130, 0, 16),
+		})
+		local desc = label(f, "", 10, Enum.Font.GothamMedium, T.sub, {
+			Position = UDim2.fromOffset(14, 30),
+			Size = UDim2.new(1, -130, 0, 14),
+		})
+		local minus = smallButton(f, "–", false, UDim2.fromOffset(26, 26), UDim2.new(1, -112, 0.5, -13))
+		local valueBox = new("Frame", {
+			Size = UDim2.fromOffset(48, 26),
+			Position = UDim2.new(1, -82, 0.5, -13),
+			BackgroundColor3 = T.bg,
+			BorderSizePixel = 0,
+		}, f)
+		corner(valueBox, 8)
+		stroke(valueBox, T.line, 1, 0)
+		local value = label(valueBox, "", 12, Enum.Font.GothamBlack, T.text, {
+			Size = UDim2.fromScale(1, 1),
+			TextXAlignment = Enum.TextXAlignment.Center,
+		})
+		local plus = smallButton(f, "+", true, UDim2.fromOffset(26, 26), UDim2.new(1, -32, 0.5, -13))
+		local function draw()
+			value.Text = getText()
+			desc.Text = describe()
+		end
+		local function bump(d)
+			onBump(d)
+			draw()
+			if CFG.AutoSave then
+				saveConfig()
+			end
+		end
+		table.insert(connections, minus.Activated:Connect(function()
+			bump(-1)
+		end))
+		table.insert(connections, plus.Activated:Connect(function()
+			bump(1)
+		end))
+		draw()
+		table.insert(stepperRefresh, draw)
+	end
+
+	-- FARM
+	toggleRow(pages.farm, 1, "AutoTrain", "Auto-train", "Stand on your best sound chamber")
+	stepper(pages.farm, 2, "Chamber", function()
+		return CFG.ChamberForce == 0 and "Best" or tostring(CFG.ChamberForce)
+	end, function()
+		return CFG.ChamberForce == 0 and "Best one you own" or "Forced chamber number"
+	end, function(d)
+		CFG.ChamberForce = math.clamp(CFG.ChamberForce + d, 0, 50)
+	end)
+	toggleRow(pages.farm, 3, "AutoEvolve", "Auto-evolve", "Evolve the moment it's ready")
+	local evoCard = card(pages.farm, 4, 52)
+	label(evoCard, "Evolve now", 12, Enum.Font.GothamBold, T.text, {
+		Position = UDim2.fromOffset(14, 10),
+		Size = UDim2.new(1, -120, 0, 16),
+	})
+	label(evoCard, "Force one evolve attempt", 10, Enum.Font.GothamMedium, T.sub, {
+		Position = UDim2.fromOffset(14, 28),
+		Size = UDim2.new(1, -120, 0, 14),
+	})
+	local evoBtn = smallButton(evoCard, "EVOLVE", true, UDim2.fromOffset(84, 30), UDim2.new(1, -98, 0.5, -15))
+	table.insert(connections, evoBtn.Activated:Connect(function()
+		local ok, res = invoke("Evolve")
+		if ok and res then
+			stats.evolves += 1
+			notify("Evolved")
+		else
+			notify("Can't evolve right now")
+		end
+	end))
+	toggleRow(pages.farm, 5, "AutoAttack", "Auto-attack", "Turn on the game's auto-attack", function(on)
+		setGameAutoAttack(on)
+	end)
+	toggleRow(pages.farm, 6, "AutoStages", "Auto-stages", "Fight waves for Wins (god mode helps)")
+	toggleRow(pages.farm, 7, "GodMode", "God mode", "Keep your health topped up")
+
+	-- PLAYER
+	toggleRow(pages.player, 1, "WalkSpeedOn", "Walk speed", "Override your run speed")
+	stepper(pages.player, 2, "Speed", function()
+		return tostring(CFG.WalkSpeed)
+	end, function()
+		return "WalkSpeed value"
+	end, function(d)
+		CFG.WalkSpeed = math.clamp(CFG.WalkSpeed + d * 2, 8, 200)
+	end)
+	toggleRow(pages.player, 3, "JumpPowerOn", "Jump power", "Override your jump height")
+	stepper(pages.player, 4, "Jump", function()
+		return tostring(CFG.JumpPower)
+	end, function()
+		return "JumpPower value"
+	end, function(d)
+		CFG.JumpPower = math.clamp(CFG.JumpPower + d * 5, 10, 500)
+	end)
+	toggleRow(pages.player, 5, "InfiniteJump", "Infinite jump", "Jump again in mid-air")
+	toggleRow(pages.player, 6, "Noclip", "Noclip", "Walk through walls", function(on)
+		if not on then
+			local c = char()
+			if c then
+				local h = c:FindFirstChild("HumanoidRootPart")
+				for _, p in ipairs(c:GetDescendants()) do
+					if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart" then
+						p.CanCollide = true
+					end
+				end
+			end
+		end
+	end)
+	toggleRow(pages.player, 7, "FlyOn", "Fly", "WASD + Space/Shift to fly", function(on)
+		if on then
+			startFly()
+		else
+			stopFly()
+		end
+	end)
+	stepper(pages.player, 8, "Fly speed", function()
+		return tostring(CFG.FlySpeed)
+	end, function()
+		return "How fast you fly"
+	end, function(d)
+		CFG.FlySpeed = math.clamp(CFG.FlySpeed + d * 5, 10, 400)
+	end)
+	toggleRow(pages.player, 9, "AntiAfk", "Anti-AFK", "Never get idle-kicked")
+
+	-- REWARDS
+	toggleRow(pages.rewards, 1, "AutoQuests", "Auto-claim quests", "Best-effort, server-validated")
+	local codeCard = card(pages.rewards, 2, 92)
+	label(codeCard, "Redeem a code", 12, Enum.Font.GothamBold, T.text, {
+		Position = UDim2.fromOffset(14, 10),
+		Size = UDim2.new(1, -28, 0, 16),
+	})
+	local codeBox = new("TextBox", {
+		Position = UDim2.fromOffset(14, 32),
+		Size = UDim2.new(1, -28, 0, 26),
+		BackgroundColor3 = T.bg,
+		BorderSizePixel = 0,
+		Text = "",
+		PlaceholderText = "enter code",
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		TextColor3 = T.text,
+		PlaceholderColor3 = T.sub,
+		ClearTextOnFocus = false,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, codeCard)
+	corner(codeBox, 8)
+	stroke(codeBox, T.line, 1, 0)
+	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, codeBox)
+	local redeemBtn = smallButton(codeCard, "REDEEM", true, UDim2.fromOffset(84, 28), UDim2.new(0, 14, 1, -38))
+	local codeStatus = label(codeCard, "codes are case-sensitive", 10, Enum.Font.GothamMedium, T.sub, {
+		Position = UDim2.new(0, 108, 1, -38),
+		Size = UDim2.new(1, -122, 0, 28),
+	})
+	table.insert(connections, redeemBtn.Activated:Connect(function()
+		local ok, msg = redeemCode(codeBox.Text)
+		codeStatus.Text = msg
+		notify("Code: " .. msg)
+	end))
+	label(pages.rewards, "Quests/codes go through the game's own checks, so invalid ones just do nothing.", 10, Enum.Font.GothamMedium, T.sub, {
+		LayoutOrder = 3,
+		Size = UDim2.new(1, 0, 0, 28),
+		TextWrapped = true,
+		TextTruncate = Enum.TextTruncate.None,
+		TextYAlignment = Enum.TextYAlignment.Top,
+	})
+
+	-- CONFIG
+	toggleRow(pages.config, 1, "AutoSave", "Auto-save", "Save on every change")
+	toggleRow(pages.config, 2, "AutoStart", "Auto-start", "Turn on your toggles at load")
+	local function themeIndex()
+		return table.find(THEME_ORDER, CFG.Theme) or 1
+	end
+	stepper(pages.config, 3, "Theme", function()
+		local nm = THEME_ORDER[themeIndex()]
+		return nm:sub(1, 1):upper() .. nm:sub(2, 4)
+	end, function()
+		return "Applies next load"
+	end, function(d)
+		CFG.Theme = THEME_ORDER[(themeIndex() - 1 + d) % #THEME_ORDER + 1]
+	end)
+	local keyCard = card(pages.config, 4, 56)
+	label(keyCard, "Hide key", 12, Enum.Font.GothamBold, T.text, {
+		Position = UDim2.fromOffset(14, 11),
+		Size = UDim2.new(1, -130, 0, 16),
+	})
+	label(keyCard, "Shows and hides the menu", 10, Enum.Font.GothamMedium, T.sub, {
+		Position = UDim2.fromOffset(14, 30),
+		Size = UDim2.new(1, -130, 0, 14),
+	})
+	local keyName = label(keyCard, CFG.MenuKeyName, 11, Enum.Font.GothamBlack, T.text, {
+		Position = UDim2.new(1, -116, 0.5, -10),
+		Size = UDim2.fromOffset(56, 20),
+		TextXAlignment = Enum.TextXAlignment.Center,
+	})
+	local setKeyBtn = smallButton(keyCard, "SET", true, UDim2.fromOffset(50, 28), UDim2.new(1, -60, 0.5, -14))
+	local awaitingKey = false
+	table.insert(connections, setKeyBtn.Activated:Connect(function()
+		awaitingKey = true
+		setKeyBtn.Text = "..."
+		keyName.Text = "press"
+	end))
+	local cfgCard = card(pages.config, 5, 88)
+	local cfgStatus = label(cfgCard, bootMsg or "", 11, Enum.Font.GothamBold, T.text, {
+		Position = UDim2.fromOffset(14, 10),
+		Size = UDim2.new(1, -28, 0, 16),
+	})
+	label(cfgCard, canFile and ("workspace/" .. CONFIG_FILE) or "this executor can't save files", 10, Enum.Font.GothamMedium, T.sub, {
+		Position = UDim2.fromOffset(14, 28),
+		Size = UDim2.new(1, -28, 0, 14),
+	})
+	local saveBtn = smallButton(cfgCard, "SAVE", true, UDim2.new(1 / 3, -12, 0, 30), UDim2.new(0, 12, 1, -40))
+	local loadBtn = smallButton(cfgCard, "LOAD", false, UDim2.new(1 / 3, -12, 0, 30), UDim2.new(1 / 3, 6, 1, -40))
+	local resetBtn = smallButton(cfgCard, "RESET", false, UDim2.new(1 / 3, -12, 0, 30), UDim2.new(2 / 3, 0, 1, -40))
+	local function repaintAll()
+		for _, p in ipairs(rowPainters) do
+			p(true)
+		end
+		for _, d in ipairs(stepperRefresh) do
+			d()
+		end
+	end
+	table.insert(connections, saveBtn.Activated:Connect(function()
+		local _, msg = saveConfig()
+		cfgStatus.Text = msg
+		notify(msg)
+	end))
+	table.insert(connections, loadBtn.Activated:Connect(function()
+		local _, msg = loadConfig()
+		repaintAll()
+		cfgStatus.Text = msg
+		notify(msg)
+	end))
+	table.insert(connections, resetBtn.Activated:Connect(function()
+		resetConfig()
+		repaintAll()
+		CFG.MenuKey = Enum.KeyCode[CFG.MenuKeyName] or Enum.KeyCode.RightControl
+		keyName.Text = CFG.MenuKeyName
+		local msg = "defaults restored"
+		if CFG.AutoSave and saveConfig() then
+			msg = msg .. " and saved"
+		end
+		cfgStatus.Text = msg
+		notify(msg)
+	end))
+
+	selectTab("farm")
+
+	-- status refresh
+	local function stateColor()
+		local anyOn = CFG.AutoTrain or CFG.AutoEvolve or CFG.AutoStages or CFG.AutoAttack
+		if not anyOn then
+			return T.idle
+		end
+		local s = string.lower(stats.status)
+		if string.find(s, "no chamber", 1, true) then
+			return T.warn
+		end
+		return T.ok
+	end
+	table.insert(connections, RunService.Heartbeat:Connect(function()
+		if not running or not gui.Parent then
+			return
+		end
+	end))
+	task.spawn(function()
+		while running and gui.Parent do
+			local anyOn = CFG.AutoTrain or CFG.AutoEvolve or CFG.AutoStages or CFG.AutoAttack
+			local col = stateColor()
+			statusText.Text = anyOn and (stats.status:sub(1, 1):upper() .. stats.status:sub(2)) or "Idle"
+			dot.BackgroundColor3 = col
+			pillDot.BackgroundColor3 = col
+			pillText.Text = anyOn and "ACTIVE" or "IDLE"
+			pillText.TextColor3 = anyOn and T.text or T.sub
+			pillStroke.Color = anyOn and col or T.line
+			task.wait(0.3)
+		end
+	end)
+
+	TweenService:Create(rootScale, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+
+	-- minimize
+	local minimized = false
+	table.insert(connections, minimize.Activated:Connect(function()
+		minimized = not minimized
+		minimize.Text = minimized and "+" or "–"
+		sidebar.Visible = not minimized
+		content.Visible = not minimized
+		footer.Visible = not minimized
+		headerDivider.Visible = not minimized
+		tween(root, { Size = UDim2.fromOffset(W, minimized and (TOP_H + 20) or H) }, 0.3)
+	end))
+
+	-- drag
+	local dragging, dragStart, startPos
+	table.insert(connections, topBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = root.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end))
+	table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end))
+
+	-- floating reopen button
+	local fab = new("TextButton", {
+		Name = "Reopen",
+		Size = UDim2.fromOffset(46, 46),
+		Position = UDim2.new(1, -62, 1, -62),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		AutoButtonColor = false,
+		Text = "V",
+		TextSize = 20,
+		Font = Enum.Font.GothamBlack,
+		TextColor3 = T.onAccent,
+		Visible = false,
+		ZIndex = 50,
+	}, gui)
+	corner(fab, 23)
+	new("UIGradient", { Color = ColorSequence.new(T.accent, T.accent2), Rotation = 45 }, fab)
+	stroke(fab, T.accent2, 1.5, 0.3)
+	table.insert(connections, fab.Activated:Connect(function()
+		root.Visible = true
+		fab.Visible = false
+	end))
+
+	-- hide key + rebind
+	table.insert(connections, UserInputService.InputBegan:Connect(function(input, processed)
+		if awaitingKey and input.UserInputType == Enum.UserInputType.Keyboard then
+			awaitingKey = false
+			CFG.MenuKey = input.KeyCode
+			CFG.MenuKeyName = input.KeyCode.Name
+			keyName.Text = CFG.MenuKeyName
+			setKeyBtn.Text = "SET"
+			if CFG.AutoSave then
+				saveConfig()
+			end
+			notify("Hide key: " .. CFG.MenuKeyName)
+			return
+		end
+		if not processed and input.KeyCode == CFG.MenuKey then
+			local vis = not root.Visible
+			root.Visible = vis
+			fab.Visible = not vis
+		end
+	end))
+
+	if CFG.AutoStart then
+		task.defer(function()
+			if CFG.AutoAttack or CFG.AutoStages then
+				setGameAutoAttack(true)
+			end
+			if CFG.FlyOn then
+				startFly()
+			end
+			notify("Auto-start: toggles active")
+		end)
+	end
+
+	local function destroy()
+		running = false
+		stopFly()
+		for _, c in ipairs(connections) do
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		table.clear(connections)
+		if gui then
+			gui:Destroy()
+		end
+		if _G.__VenomHub and _G.__VenomHub.Destroy == destroy then
+			_G.__VenomHub = nil
+		end
+	end
+	table.insert(connections, close.Activated:Connect(destroy))
+
+	_G.__VenomHub = { Destroy = destroy, Config = CFG, Stats = stats }
+end
+
+buildMenu()
