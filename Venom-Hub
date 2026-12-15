@@ -491,6 +491,26 @@ local function livingEnemies(center, radius)
 	return list
 end
 
+-- nearest VenomEnemy INCLUDING shielded/Untouchable ones (boss pillars toggle
+-- Untouchable between their destroy windows). used to pre-position so auto-attack
+-- connects the moment a pillar's window opens, instead of drifting after one kill
+local function nearestVenom(center, radius)
+	local best, bestD = nil, math.huge
+	for _, m in ipairs(CollectionService:GetTagged(VENOM_ENEMY_TAG)) do
+		if m:IsDescendantOf(Workspace) and not m:GetAttribute("Dead") then
+			local part = enemyPart(m)
+			if part then
+				local d = (part.Position - center).Magnitude
+				if d <= radius and d < bestD then
+					bestD = d
+					best = { model = m, part = part, pos = part.Position }
+				end
+			end
+		end
+	end
+	return best, bestD
+end
+
 local function targetStage()
 	if CFG.StageMode == "manual" then
 		return math.max(1, CFG.ManualStage)
@@ -548,32 +568,37 @@ local function stagesStep()
 		return
 	end
 	local foes = livingEnemies(cf.Position, 140)
-	if #foes > 0 then
-		-- enemies up (including boss shield adds like the Choir monks): stand on the
-		-- nearest so the game's auto-swing (reach 9) connects. killing the shield adds
-		-- drops the forcefield; we never touch the win pad
-		local best, bestD = nil, math.huge
-		for _, e in ipairs(foes) do
-			local d = (e.pos - root.Position).Magnitude
-			if d < bestD then
-				bestD, best = d, e
-			end
+	-- target the nearest HITTABLE enemy (normal adds, or a pillar in its open window)
+	local target, tDist = nil, math.huge
+	for _, e in ipairs(foes) do
+		local d = (e.pos - root.Position).Magnitude
+		if d < tDist then
+			tDist, target = d, e
 		end
-		if best and bestD > BITE_REACH - 3 then
-			local dir = best.pos - root.Position
+	end
+	-- nothing hittable but the stage isn't cleared: boss shield is up between windows.
+	-- camp the nearest shielded VenomEnemy (pillar/boss) so the game's auto-swing lands
+	-- the instant it becomes destroyable, so we clear every pillar, not just the first
+	if not target then
+		target, tDist = nearestVenom(cf.Position, 180)
+	end
+	if target then
+		if tDist > BITE_REACH - 3 then
+			local dir = target.pos - root.Position
 			dir = Vector3.new(dir.X, 0, dir.Z)
 			if dir.Magnitude < 0.01 then
 				dir = root.CFrame.LookVector
 			end
-			local standPos = best.pos - dir.Unit * 4 + Vector3.new(0, 2, 0)
-			root.CFrame = CFrame.lookAt(standPos, best.pos)
+			local standPos = target.pos - dir.Unit * 4 + Vector3.new(0, 2, 0)
+			root.CFrame = CFrame.lookAt(standPos, target.pos)
 		end
-		stats.status = "stage " .. tostring(curTarget) .. " - " .. tostring(#foes) .. " enemies"
+		stats.status = (#foes > 0)
+			and ("stage " .. tostring(curTarget) .. " - " .. tostring(#foes) .. " enemies")
+			or ("stage " .. tostring(curTarget) .. " - shield up, holding a pillar")
 		return
 	end
-	-- no enemies right now: a boss between add waves, or shield up. hold and wait.
-	-- if the whole stage drags past the timeout, bank every win earned this run
-	-- (LeavingReward) so a wall like the Choir shield can't waste the run, then restart
+	-- truly nothing to fight. hold and wait; if the stage drags past the timeout, bank
+	-- every win earned this run (LeavingReward) so a wall can't waste it, then restart
 	if CFG.StageMode ~= "manual" and os.clock() - stageStart > CFG.GiveUp then
 		stats.status = "stage " .. tostring(curTarget) .. " stuck - cashing out wins"
 		cashOutWins()
