@@ -460,7 +460,7 @@ end
 
 local curTarget, stageSince = nil, 0
 local climbStage = 1
-local arriveAt, sawEnemies = 0, false
+local stageStart = 0
 local VENOM_ENEMY_TAG = "VenomEnemy"   -- EnemyController.TAG, build 116448925875915
 local BITE_REACH = 9                   -- Combat.Moves.Bite.reach, same build
 
@@ -498,11 +498,17 @@ local function targetStage()
 	return math.max(1, climbStage)
 end
 
+-- a stage is cleared when the server adds it to LocalPlayer.WinReady (",n," in the string);
+-- that's the same check GateController.counted() uses, so it's the authoritative signal
+local function stageCountedReady(n)
+	local a = LocalPlayer:GetAttribute("WinReady")
+	return type(a) == "string" and a:find("," .. n .. ",", 1, true) ~= nil
+end
+
 local function rebuildStageList()
 	climbStage = math.max(1, CFG.StartStage)
 	curTarget = nil
-	arriveAt = 0
-	sawEnemies = false
+	stageStart = 0
 end
 
 local function stagesStep()
@@ -513,13 +519,23 @@ local function stagesStep()
 	end
 	if curTarget == nil then
 		curTarget = targetStage()
-		arriveAt = 0
-		sawEnemies = false
+		stageStart = os.clock()
 	end
-	-- Wins/BestStage ticked server-side: just count it, the clear below advances us
 	if clearedFlag then
 		clearedFlag = false
 		stats.cleared = (stats.cleared or 0) + 1
+	end
+	-- stage actually cleared (server added it to WinReady): climb to the next one.
+	-- bosses raise shields and spawn add waves with gaps, so we advance ONLY on this
+	-- real signal, never on a momentary empty zone - that used to skip off the boss
+	if CFG.StageMode ~= "manual" and stageCountedReady(curTarget) then
+		climbStage += 1
+		curTarget = targetStage()
+		stageStart = os.clock()
+		if uiNotify then
+			uiNotify("Cleared -> stage " .. tostring(curTarget))
+		end
+		return
 	end
 	local cf = stageCFrame(curTarget)
 	if not cf then
@@ -529,19 +545,13 @@ local function stagesStep()
 	-- get into the stage zone so StreamingEnabled loads its enemies in
 	if (root.Position - cf.Position).Magnitude > 60 then
 		root.CFrame = cf + Vector3.new(0, 5, 0)
-		arriveAt = os.clock()
-		sawEnemies = false
 		return
-	end
-	if arriveAt == 0 then
-		arriveAt = os.clock()
 	end
 	local foes = livingEnemies(cf.Position, 140)
 	if #foes > 0 then
-		-- enemies up: stand on the nearest so the game's auto-swing (reach 9) connects.
-		-- the server grants the Win when they die; we NEVER touch the win pad (touching
-		-- it unbeaten only throws "Clear Stage N first!"), so nothing pokes the 2x offer
-		sawEnemies = true
+		-- enemies up (including boss shield adds like the Choir monks): stand on the
+		-- nearest so the game's auto-swing (reach 9) connects. killing the shield adds
+		-- drops the forcefield; we never touch the win pad
 		local best, bestD = nil, math.huge
 		for _, e in ipairs(foes) do
 			local d = (e.pos - root.Position).Magnitude
@@ -558,28 +568,24 @@ local function stagesStep()
 			local standPos = best.pos - dir.Unit * 4 + Vector3.new(0, 2, 0)
 			root.CFrame = CFrame.lookAt(standPos, best.pos)
 		end
-		stats.status = "stage " .. tostring(curTarget) .. " - " .. tostring(#foes) .. " enemies left"
+		stats.status = "stage " .. tostring(curTarget) .. " - " .. tostring(#foes) .. " enemies"
 		return
 	end
-	-- no enemies left. count the stage clear if we actually fought it, or if the zone
-	-- has stayed empty long enough that it was already clear (enemies had time to stream)
-	if sawEnemies or (os.clock() - arriveAt > 4) then
-		if CFG.StageMode == "manual" then
-			sawEnemies = false
-			arriveAt = os.clock()
-			stats.status = "stage " .. tostring(curTarget) .. " clear - waiting for respawn"
-		else
-			climbStage += 1
-			curTarget = targetStage()
-			arriveAt = 0
-			sawEnemies = false
-			if uiNotify then
-				uiNotify("Cleared -> stage " .. tostring(curTarget))
-			end
+	-- no enemies right now: a boss between add waves, or shield up. hold and wait.
+	-- if the whole stage drags past the timeout, bank every win earned this run
+	-- (LeavingReward) so a wall like the Choir shield can't waste the run, then restart
+	if CFG.StageMode ~= "manual" and os.clock() - stageStart > CFG.GiveUp then
+		stats.status = "stage " .. tostring(curTarget) .. " stuck - cashing out wins"
+		cashOutWins()
+		if uiNotify then
+			uiNotify("Stuck on stage " .. tostring(curTarget) .. " - banked wins, restarting")
 		end
-	else
-		stats.status = "stage " .. tostring(curTarget) .. " - loading enemies"
+		climbStage = math.max(1, CFG.StartStage)
+		curTarget = targetStage()
+		stageStart = os.clock() + 4
+		return
 	end
+	stats.status = "stage " .. tostring(curTarget) .. " - waiting for enemies"
 end
 
 local lastRaid = 0
@@ -1681,7 +1687,7 @@ local function buildMenu()
 	stepper(pages.farm, 10, "Give up after", function()
 		return CFG.GiveUp .. "s"
 	end, function()
-		return "Move on if a stage stalls"
+		return "Stuck this long: bank wins, restart run"
 	end, function(d)
 		CFG.GiveUp = math.clamp(CFG.GiveUp + d * 15, 30, 300)
 	end)
