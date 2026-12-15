@@ -66,8 +66,9 @@ local CFG = {
 	AutoEvolve = false,
 	AutoAttack = false,
 	AutoStages = false,
-	StageMode = "best",
+	StageMode = "climb",
 	ManualStage = 1,
+	StartStage = 1,
 	GiveUp = 90,
 	GodMode = false,
 	AutoRaid = false,
@@ -439,15 +440,17 @@ local function winPadFor(stage)
 end
 
 local curTarget, stageSince, bankTick = nil, 0, 0
+local climbStage = 1
 
 local function targetStage()
 	if CFG.StageMode == "manual" then
 		return math.max(1, CFG.ManualStage)
 	end
-	return math.max(1, bestStageNum() + 1)
+	return math.max(1, climbStage)
 end
 
 local function rebuildStageList()
+	climbStage = math.max(1, CFG.StartStage)
 	curTarget = nil
 end
 
@@ -467,13 +470,14 @@ local function stagesStep()
 		clearedFlag = false
 		stats.cleared = (stats.cleared or 0) + 1
 		if CFG.StageMode ~= "manual" then
+			climbStage += 1
 			curTarget = targetStage()
+			if uiNotify then
+				uiNotify("Cleared -> stage " .. tostring(curTarget))
+			end
 		end
 		stageSince = os.clock()
 		bankTick = 0
-		if uiNotify then
-			uiNotify("Stage cleared -> stage " .. tostring(curTarget))
-		end
 	end
 	local cf = stageCFrame(curTarget)
 	if not cf then
@@ -502,14 +506,11 @@ local function stagesStep()
 			root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 3, 0))
 		end
 	end
-	-- stalling too long: drop a stage to a beatable one
+	-- can't clear it: you can't skip ahead, so keep trying and say so
 	if os.clock() - stageSince > CFG.GiveUp then
-		if CFG.StageMode ~= "manual" then
-			curTarget = math.max(1, curTarget - 1)
-		end
 		stageSince = os.clock()
 		if uiNotify then
-			uiNotify("Stage stalling -> stage " .. tostring(curTarget))
+			uiNotify("Stuck on stage " .. tostring(curTarget) .. " - train more?")
 		end
 	end
 end
@@ -1459,11 +1460,19 @@ local function buildMenu()
 		rebuildStageList()
 	end)
 	stepper(pages.farm, 7, "Stage mode", function()
-		return CFG.StageMode == "best" and "Best" or "Man"
+		return CFG.StageMode == "climb" and "Climb" or "Man"
 	end, function()
-		return CFG.StageMode == "best" and "Best for your level" or "Use the manual stage"
+		return CFG.StageMode == "climb" and "Clear 1,2,3... in order" or "Farm one fixed stage"
 	end, function()
-		CFG.StageMode = CFG.StageMode == "best" and "manual" or "best"
+		CFG.StageMode = CFG.StageMode == "climb" and "manual" or "climb"
+		rebuildStageList()
+	end)
+	stepper(pages.farm, 9, "Start stage", function()
+		return tostring(CFG.StartStage)
+	end, function()
+		return "Climb begins here (1 = from the start)"
+	end, function(d)
+		CFG.StartStage = math.clamp(CFG.StartStage + d, 1, 50)
 		rebuildStageList()
 	end)
 	stepper(pages.farm, 8, "Manual stage", function()
