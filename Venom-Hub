@@ -88,6 +88,12 @@ local CFG = {
 
 	AutoQuests = false,
 
+	AutoDepths = false,
+	DepthsChristmas = false,
+	DepthsPick = true,
+	AllStages = false,
+	AllWorlds = false,
+
 	AutoSave = true,
 	AutoStart = false,
 	Theme = "venom",
@@ -404,6 +410,16 @@ end
 -- bank the current run's wins: LeavingController leaves the run via this RemoteFunction
 local function cashOutWins()
 	return invoke("LeavingReward")
+end
+
+-- client-honored gates: GateController.passable() and Maps.Open() return true when the
+-- player has AllStages / AllWorlds set, so this opens every gate/world CLIENT-SIDE for
+-- teleport and roaming. the server still validates real clears, so it grants no rewards
+local function setClientUnlock()
+	pcall(function()
+		LocalPlayer:SetAttribute("AllStages", CFG.AllStages and true or nil)
+		LocalPlayer:SetAttribute("AllWorlds", CFG.AllWorlds and true or nil)
+	end)
 end
 
 local function stageCFrame(n)
@@ -724,6 +740,124 @@ local function redeemCode(code)
 	return ok, ok and (tostring(res) ~= "false" and "redeemed" or "invalid/used") or "failed"
 end
 
+-- ========================= infinite depths =========================
+local function inDepths()
+	return LocalPlayer:GetAttribute("Depths") ~= nil
+end
+
+local function depthsDowned()
+	return LocalPlayer:GetAttribute("DepthsDown") ~= nil
+end
+
+-- the card picker is a ScreenGui "DepthsCardPicker" with Card1/2/3 buttons; the real
+-- card ids only exist in the live server payload, so we fire the game's own button
+-- instead of inventing a Pick payload
+local function pickDepthsCard()
+	local gui
+	pcall(function()
+		local root = (gethui and gethui()) or LocalPlayer:FindFirstChild("PlayerGui")
+		gui = root and root:FindFirstChild("DepthsCardPicker")
+	end)
+	if not gui then
+		return false
+	end
+	local btn
+	for _, d in ipairs(gui:GetDescendants()) do
+		if d:IsA("GuiButton") and d.Visible and tostring(d.Name):match("^Card") then
+			btn = d
+			break
+		end
+	end
+	if not btn then
+		for _, d in ipairs(gui:GetDescendants()) do
+			if d:IsA("GuiButton") and d.Visible then
+				btn = d
+				break
+			end
+		end
+	end
+	if not btn then
+		return false
+	end
+	local fired = false
+	pcall(function()
+		if firesignal then
+			firesignal(btn.Activated)
+			fired = true
+		end
+	end)
+	if not fired then
+		pcall(function()
+			if getconnections then
+				for _, c in ipairs(getconnections(btn.Activated)) do
+					if c.Fire then
+						c:Fire()
+					end
+				end
+				fired = true
+			end
+		end)
+	end
+	return fired
+end
+
+local lastDepthsTry, lastPick = 0, 0
+local function depthsStep()
+	-- dying wipes a depths run, so god mode is forced on while this farms
+	setGameGod(true)
+	local root = hrp()
+	if not root then
+		return
+	end
+	if not inDepths() then
+		if os.clock() - lastDepthsTry > 6 then
+			lastDepthsTry = os.clock()
+			local mode = CFG.DepthsChristmas and "Christmas" or "Infinite"
+			pcall(function()
+				LocalPlayer:SetAttribute("DepthsMode", mode)
+			end)
+			fireEvent("Depths", "Mode", mode)
+			fireEvent("Depths", "Enter", nil, nil)
+			stats.status = "depths: entering (" .. mode .. ")"
+		end
+		return
+	end
+	setGameAutoAttack(true)
+	if depthsDowned() then
+		stats.status = "depths: downed"
+		return
+	end
+	local foes = livingEnemies(root.Position, 220)
+	if #foes > 0 then
+		local best, bestD = nil, math.huge
+		for _, e in ipairs(foes) do
+			local d = (e.pos - root.Position).Magnitude
+			if d < bestD then
+				bestD, best = d, e
+			end
+		end
+		if best and bestD > BITE_REACH - 3 then
+			local dir = best.pos - root.Position
+			dir = Vector3.new(dir.X, 0, dir.Z)
+			if dir.Magnitude < 0.01 then
+				dir = root.CFrame.LookVector
+			end
+			root.CFrame = CFrame.lookAt(best.pos - dir.Unit * 4 + Vector3.new(0, 2, 0), best.pos)
+		end
+		stats.status = "depths: " .. tostring(#foes) .. " enemies"
+		return
+	end
+	-- room clear: the game fires Cleared/Next itself; we just pick a card so it won't stall
+	if CFG.DepthsPick and os.clock() - lastPick > 1 then
+		lastPick = os.clock()
+		if pickDepthsCard() then
+			stats.status = "depths: picked a card"
+			return
+		end
+	end
+	stats.status = "depths: clear - advancing"
+end
+
 -- character respawn hookup for player mods
 local function applyCharacter(c)
 	joinedChamber = nil
@@ -782,14 +916,20 @@ task.spawn(function()
 		if CFG.AutoQuests then
 			questStep()
 		end
+		if CFG.AutoDepths then
+			depthsStep()
+		end
 	end
 end)
 
 task.spawn(function()
 	while running do
 		task.wait(0.5)
-		if CFG.AutoAttack or CFG.AutoStages then
+		if CFG.AutoAttack or CFG.AutoStages or CFG.AutoDepths then
 			setGameAutoAttack(true)
+		end
+		if CFG.AllStages or CFG.AllWorlds then
+			setClientUnlock()
 		end
 	end
 end)
@@ -1214,11 +1354,12 @@ local function buildMenu()
 	end
 	uiNotify = notify
 
-	local TAB_ORDER = { "farm", "player", "rewards", "teleport", "config" }
+	local TAB_ORDER = { "farm", "player", "rewards", "depths", "teleport", "config" }
 	local TAB_INFO = {
 		farm = { "Farm", "Train, evolve, stages" },
 		player = { "Player", "Speed, fly, noclip" },
 		rewards = { "Rewards", "Quests and codes" },
+		depths = { "Depths", "Infinite Depths wave farm" },
 		teleport = { "Teleport", "Jump anywhere you need" },
 		config = { "Config", "Save, theme, hide key" },
 	}
@@ -1526,7 +1667,7 @@ local function buildMenu()
 	end, function()
 		return "Climb begins here (1 = from the start)"
 	end, function(d)
-		CFG.StartStage = math.clamp(CFG.StartStage + d, 1, 50)
+		CFG.StartStage = math.clamp(CFG.StartStage + d, 1, 90)
 		rebuildStageList()
 	end)
 	stepper(pages.farm, 8, "Manual stage", function()
@@ -1534,7 +1675,7 @@ local function buildMenu()
 	end, function()
 		return "Only used in Manual mode"
 	end, function(d)
-		CFG.ManualStage = math.clamp(CFG.ManualStage + d, 1, 50)
+		CFG.ManualStage = math.clamp(CFG.ManualStage + d, 1, 90)
 		rebuildStageList()
 	end)
 	stepper(pages.farm, 10, "Give up after", function()
@@ -1655,13 +1796,35 @@ local function buildMenu()
 		TextYAlignment = Enum.TextYAlignment.Top,
 	})
 
+	-- DEPTHS
+	toggleRow(pages.depths, 1, "AutoDepths", "Auto Infinite Depths", "Enter, fight every wave, god mode forced on", function(on)
+		if on then
+			setGameGod(true)
+		end
+	end)
+	toggleRow(pages.depths, 2, "DepthsChristmas", "Christmas event mode", "Winter Depths - needs Winter Keys to enter")
+	toggleRow(pages.depths, 3, "DepthsPick", "Auto-pick cards", "Grab the first card so waves don't stall")
+	label(pages.depths, "The server checks every clear, so you fight the waves for real - this just runs it with god mode so you never go down. Christmas mode costs Winter Keys per run; with none it won't enter and stays on normal.", 10, Enum.Font.GothamMedium, T.sub, {
+		LayoutOrder = 5,
+		Size = UDim2.new(1, 0, 0, 60),
+		TextWrapped = true,
+		TextTruncate = Enum.TextTruncate.None,
+		TextYAlignment = Enum.TextYAlignment.Top,
+	})
+
 	-- TELEPORT
+	toggleRow(pages.teleport, 20, "AllStages", "Unlock all stage gates", "Client-side: open every gate to teleport in", function()
+		setClientUnlock()
+	end)
+	toggleRow(pages.teleport, 21, "AllWorlds", "Unlock all worlds", "Client-side: reach any world's stages", function()
+		setClientUnlock()
+	end)
 	stepper(pages.teleport, 1, "Stage", function()
 		return tostring(CFG.TpStage)
 	end, function()
 		return "Pick a stage, then Go"
 	end, function(d)
-		CFG.TpStage = math.clamp(CFG.TpStage + d, 1, 50)
+		CFG.TpStage = math.clamp(CFG.TpStage + d, 1, 90)
 	end)
 	local stageGo = card(pages.teleport, 2, 48)
 	label(stageGo, "Go to stage", 12, Enum.Font.GothamBold, T.text, {
