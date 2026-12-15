@@ -70,6 +70,7 @@ local CFG = {
 	ManualStage = 1,
 	StartStage = 1,
 	CollectWins = true,
+	Use2x = false,
 	GiveUp = 90,
 	GodMode = false,
 	AutoRaid = false,
@@ -544,11 +545,64 @@ local function winReadySet()
 	return set
 end
 
+-- each cleared stage shows TWO pads with the same Stage attribute: a 2x pad (higher
+-- "N Wins" label, needs the DoubleWins pass) and a regular pad (lower). read the label
+-- numbers to tell them apart
+local function padWinValue(pad)
+	local best
+	local holders = { pad }
+	if pad.Parent then
+		holders[#holders + 1] = pad.Parent
+	end
+	for _, holder in ipairs(holders) do
+		for _, d in ipairs(holder:GetDescendants()) do
+			if d:IsA("TextLabel") or d:IsA("TextButton") then
+				local n = tostring(d.Text):gsub(",", ""):match("(%d+)%s*[Ww]ins?")
+				if n then
+					local num = tonumber(n)
+					if num and (not best or num > best) then
+						best = num
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function winPadForMode(stage, want2x)
+	local pads = {}
+	for _, pad in ipairs(CollectionService:GetTagged("VenomWinPad")) do
+		local part = pad:IsA("BasePart") and pad or pad:FindFirstChildWhichIsA("BasePart", true)
+		local st = pad:GetAttribute("Stage")
+		if st == nil and pad.Parent then
+			st = pad.Parent:GetAttribute("Stage")
+		end
+		if part and st == stage then
+			pads[#pads + 1] = { part = part, val = padWinValue(pad) or 0 }
+		end
+	end
+	if #pads == 0 then
+		return nil
+	end
+	if #pads == 1 then
+		return pads[1].part
+	end
+	table.sort(pads, function(a, b)
+		return a.val > b.val
+	end)
+	-- pads[1] = highest payout = 2x pad; last = regular
+	if want2x then
+		return pads[1].part
+	end
+	return pads[#pads].part
+end
+
 -- stand on a stage's win pad slowly to collect its win. the pad ignores the touch if
 -- you're moving faster than Encounters.PadFlySpeed (40), so we zero velocity first.
--- collecting pays 2x automatically if you own the DoubleWins pass, otherwise regular
+-- Use2x picks the 2x pad (needs the pass); off picks the regular pad
 local function standOnPad(stage)
-	local pad = winPadFor(stage)
+	local pad = winPadForMode(stage, CFG.Use2x)
 	local root = hrp()
 	if not pad or not root then
 		return false
@@ -1798,7 +1852,8 @@ local function buildMenu()
 	toggleRow(pages.farm, 11, "GodMode", "God mode", "Clamp all damage - can't drop below 1 HP", function(on)
 		setGameGod(on)
 	end)
-	toggleRow(pages.farm, 12, "CollectWins", "Collect wins", "Step on each pad to bank the win (2x if you own it)")
+	toggleRow(pages.farm, 12, "CollectWins", "Collect wins", "Step on each pad to bank the stage's win")
+	toggleRow(pages.farm, 13, "Use2x", "Use 2x Wins pad", "On: 2x pad (needs the pass). Off: regular pad")
 
 	-- PLAYER
 	toggleRow(pages.player, 1, "WalkSpeedOn", "Walk speed", "Override your run speed")
