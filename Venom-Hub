@@ -243,13 +243,8 @@ local function dataGet(key)
 	return pr and pr[key]
 end
 
-local function doAttack()
-	if CombatController then
-		pcall(function()
-			CombatController:Attack()
-		end)
-	end
-end
+-- the game swings on its own when its AutoAttack setting is on and a VenomEnemy
+-- is within Bite reach (9), so we keep the setting on and stand next to enemies
 
 local function playerEvolutions()
 	local e = dataGet("Evolutions")
@@ -398,11 +393,6 @@ local function setGameAutoAttack(on)
 	fireEvent("Settings", "Set", "AutoAttack", on and true or false)
 end
 
-local function bestStageNum()
-	local b = dataGet("BestStage") or dataGet("Stage")
-	return (type(b) == "number" and b > 0) and b or 1
-end
-
 local function stageCFrame(n)
 	if not Maps then
 		return nil
@@ -441,6 +431,36 @@ end
 
 local curTarget, stageSince, bankTick = nil, 0, 0
 local climbStage = 1
+local bankedFor = nil
+local VENOM_ENEMY_TAG = "VenomEnemy"   -- EnemyController.TAG, build 116448925875915
+local BITE_REACH = 9                   -- Combat.Moves.Bite.reach, same build
+
+local function enemyPart(m)
+	return m:FindFirstChild("UpperTorso") or m:FindFirstChild("HumanoidRootPart")
+end
+
+local function enemyAlive(m)
+	if not m:IsDescendantOf(Workspace) then
+		return false
+	end
+	if m:GetAttribute("Dead") or m:GetAttribute("Finishing") or m:GetAttribute("Untouchable") then
+		return false
+	end
+	return enemyPart(m) ~= nil
+end
+
+local function livingEnemies(center, radius)
+	local list = {}
+	for _, m in ipairs(CollectionService:GetTagged(VENOM_ENEMY_TAG)) do
+		if enemyAlive(m) then
+			local part = enemyPart(m)
+			if part and (part.Position - center).Magnitude <= radius then
+				list[#list + 1] = { model = m, part = part, pos = part.Position }
+			end
+		end
+	end
+	return list
+end
 
 local function targetStage()
 	if CFG.StageMode == "manual" then
@@ -452,6 +472,7 @@ end
 local function rebuildStageList()
 	climbStage = math.max(1, CFG.StartStage)
 	curTarget = nil
+	bankedFor = nil
 end
 
 local function stagesStep()
@@ -465,7 +486,7 @@ local function stagesStep()
 		stageSince = os.clock()
 		bankTick = 0
 	end
-	-- a stage just cleared: climb to the next one
+	-- a stage just cleared (Wins/BestStage ticked): climb to the next one
 	if clearedFlag then
 		clearedFlag = false
 		stats.cleared = (stats.cleared or 0) + 1
@@ -476,42 +497,62 @@ local function stagesStep()
 				uiNotify("Cleared -> stage " .. tostring(curTarget))
 			end
 		end
+		bankedFor = nil
 		stageSince = os.clock()
-		bankTick = 0
 	end
 	local cf = stageCFrame(curTarget)
 	if not cf then
-		if CFG.StageMode ~= "manual" then
-			curTarget = math.max(1, bestStageNum())
-			cf = stageCFrame(curTarget)
-		end
-		if not cf then
-			stats.status = "stage " .. tostring(curTarget) .. " has no map data"
-			return
-		end
+		stats.status = "stage " .. tostring(curTarget) .. " has no map data"
+		return
 	end
-	-- teleport into the stage zone (streams the area in)
+	-- teleport into the stage zone so StreamingEnabled loads its enemies in
 	if (root.Position - cf.Position).Magnitude > 60 then
 		root.CFrame = cf + Vector3.new(0, 5, 0)
 		stageSince = os.clock()
-		bankTick = os.clock()
+		return
 	end
-	stats.status = "fighting stage " .. tostring(curTarget)
-	doAttack()
-	-- once the pad streams in near us, step on it to bank the Win
-	if os.clock() - bankTick > 4 then
-		bankTick = os.clock()
+	local foes = livingEnemies(cf.Position, 140)
+	if #foes > 0 then
+		-- enemies still up: never touch the win pad yet; stand on the nearest
+		-- one so the game's own auto-swing (reach 9) connects
+		bankedFor = nil
+		local best, bestD = nil, math.huge
+		for _, e in ipairs(foes) do
+			local d = (e.pos - root.Position).Magnitude
+			if d < bestD then
+				bestD, best = d, e
+			end
+		end
+		if best and bestD > BITE_REACH - 3 then
+			local dir = best.pos - root.Position
+			dir = Vector3.new(dir.X, 0, dir.Z)
+			if dir.Magnitude < 0.01 then
+				dir = root.CFrame.LookVector
+			end
+			local standPos = best.pos - dir.Unit * 4 + Vector3.new(0, 2, 0)
+			root.CFrame = CFrame.lookAt(standPos, best.pos)
+		end
+		stats.status = "stage " .. tostring(curTarget) .. " - " .. tostring(#foes) .. " enemies left"
+		stageSince = os.clock()
+		return
+	end
+	-- zone is clear: step on the win pad once to bank the Win (no spamming)
+	if bankedFor ~= curTarget then
 		local pad = winPadFor(curTarget)
 		if pad then
 			root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 3, 0))
+			bankedFor = curTarget
+			stats.status = "stage " .. tostring(curTarget) .. " clear - banking win"
+		else
+			stats.status = "stage " .. tostring(curTarget) .. " clear - no win pad"
 		end
+	else
+		stats.status = "stage " .. tostring(curTarget) .. " clear - waiting for win"
 	end
-	-- can't clear it: you can't skip ahead, so keep trying and say so
+	-- cleared but the win never registered: re-step the pad after a while
 	if os.clock() - stageSince > CFG.GiveUp then
 		stageSince = os.clock()
-		if uiNotify then
-			uiNotify("Stuck on stage " .. tostring(curTarget) .. " - train more?")
-		end
+		bankedFor = nil
 	end
 end
 
@@ -733,9 +774,9 @@ end)
 
 task.spawn(function()
 	while running do
-		task.wait(0.12)
-		if CombatController and (CFG.AutoAttack or CFG.AutoStages) then
-			doAttack()
+		task.wait(0.5)
+		if CFG.AutoAttack or CFG.AutoStages then
+			setGameAutoAttack(true)
 		end
 	end
 end)
