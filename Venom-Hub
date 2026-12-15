@@ -72,6 +72,8 @@ local CFG = {
 	GiveUp = 90,
 	GodMode = false,
 	AutoRaid = false,
+	TpStage = 1,
+	TpChamber = 0,
 	EvolveEvery = 3,
 
 	WalkSpeedOn = false,
@@ -634,6 +636,81 @@ end)
 
 -- fly lifecycle on toggle handled by setters in GUI via startFly/stopFly
 
+-- ========================= teleport =========================
+
+local function tpToPart(part, yoff)
+	local root = hrp()
+	if root and part and part:IsA("BasePart") then
+		root.CFrame = CFrame.new(part.Position + Vector3.new(0, yoff or 4, 0))
+		return true
+	end
+	return false
+end
+
+local function partOf(inst)
+	if not inst then
+		return nil
+	end
+	if inst:IsA("BasePart") then
+		return inst
+	end
+	if inst:IsA("Model") then
+		return inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return inst:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function findNamed(name)
+	return partOf(Workspace:FindFirstChild(name, true))
+end
+
+local function chamberByNumber(n)
+	for _, m in ipairs(CollectionService:GetTagged("SoundChamber")) do
+		if m:GetAttribute("Chamber") == n then
+			return m
+		end
+	end
+	return nil
+end
+
+local function tpStage(n)
+	local pad = winPadFor(n)
+	if tpToPart(pad, 4) then
+		return true, "stage " .. n
+	end
+	return false, "stage " .. n .. " not found"
+end
+
+local function tpChamber(n)
+	local m = n == 0 and (select(1, bestChamber())) or chamberByNumber(n)
+	local pad = m and chamberPad(m)
+	local root = hrp()
+	if root and pad then
+		root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 3.5, 0))
+		return true, n == 0 and "best chamber" or ("chamber " .. n)
+	end
+	return false, "chamber not found"
+end
+
+local function tpNamed(name, label)
+	local part = findNamed(name)
+	if tpToPart(part, 5) then
+		return true, label
+	end
+	return false, label .. " not found"
+end
+
+local function tpRaid()
+	for _, m in ipairs(Workspace:GetDescendants()) do
+		if (m:IsA("Model") or m:IsA("BasePart")) and m:GetAttribute("Raid") ~= nil then
+			if tpToPart(partOf(m), 6) then
+				return true, "raid boss"
+			end
+		end
+	end
+	return false, "no active raid"
+end
+
 -- ========================= GUI =========================
 
 local function buildMenu()
@@ -971,11 +1048,12 @@ local function buildMenu()
 	end
 	uiNotify = notify
 
-	local TAB_ORDER = { "farm", "player", "rewards", "config" }
+	local TAB_ORDER = { "farm", "player", "rewards", "teleport", "config" }
 	local TAB_INFO = {
 		farm = { "Farm", "Train, evolve, stages" },
 		player = { "Player", "Speed, fly, noclip" },
 		rewards = { "Rewards", "Quests and codes" },
+		teleport = { "Teleport", "Jump anywhere you need" },
 		config = { "Config", "Save, theme, hide key" },
 	}
 	local pages, tabs = {}, {}
@@ -1391,6 +1469,66 @@ local function buildMenu()
 		TextTruncate = Enum.TextTruncate.None,
 		TextYAlignment = Enum.TextYAlignment.Top,
 	})
+
+	-- TELEPORT
+	stepper(pages.teleport, 1, "Stage", function()
+		return tostring(CFG.TpStage)
+	end, function()
+		return "Pick a stage, then Go"
+	end, function(d)
+		CFG.TpStage = math.clamp(CFG.TpStage + d, 1, 50)
+	end)
+	local stageGo = card(pages.teleport, 2, 48)
+	label(stageGo, "Go to stage", 12, Enum.Font.GothamBold, T.text, {
+		Position = UDim2.fromOffset(14, 15),
+		Size = UDim2.new(1, -110, 0, 18),
+	})
+	local stageGoBtn = smallButton(stageGo, "GO", true, UDim2.fromOffset(84, 28), UDim2.new(1, -98, 0.5, -14))
+	table.insert(connections, stageGoBtn.Activated:Connect(function()
+		local ok, msg = tpStage(CFG.TpStage)
+		notify(ok and ("Teleported to " .. msg) or msg)
+	end))
+	stepper(pages.teleport, 3, "Chamber", function()
+		return CFG.TpChamber == 0 and "Best" or tostring(CFG.TpChamber)
+	end, function()
+		return "0 = your best chamber"
+	end, function(d)
+		CFG.TpChamber = math.clamp(CFG.TpChamber + d, 0, 20)
+	end)
+	local chamberGo = card(pages.teleport, 4, 48)
+	label(chamberGo, "Go to chamber", 12, Enum.Font.GothamBold, T.text, {
+		Position = UDim2.fromOffset(14, 15),
+		Size = UDim2.new(1, -110, 0, 18),
+	})
+	local chamberGoBtn = smallButton(chamberGo, "GO", true, UDim2.fromOffset(84, 28), UDim2.new(1, -98, 0.5, -14))
+	table.insert(connections, chamberGoBtn.Activated:Connect(function()
+		local ok, msg = tpChamber(CFG.TpChamber)
+		notify(ok and ("Teleported to " .. msg) or msg)
+	end))
+	local function placeBtn(order, title, fn)
+		local c = card(pages.teleport, order, 44)
+		label(c, title, 12, Enum.Font.GothamBold, T.text, {
+			Position = UDim2.fromOffset(14, 13),
+			Size = UDim2.new(1, -110, 0, 18),
+		})
+		local b = smallButton(c, "GO", false, UDim2.fromOffset(84, 28), UDim2.new(1, -98, 0.5, -14))
+		table.insert(connections, b.Activated:Connect(function()
+			local ok, msg = fn()
+			notify(ok and ("Teleported to " .. msg) or msg)
+		end))
+	end
+	placeBtn(5, "Hub / spawn", function()
+		return tpNamed("HubSpawn", "hub")
+	end)
+	placeBtn(6, "Mutagen Altar", function()
+		return tpNamed("MutagenAltar", "altar")
+	end)
+	placeBtn(7, "Travelling Merchant", function()
+		return tpNamed("TravellingMerchant", "merchant")
+	end)
+	placeBtn(8, "Active raid boss", function()
+		return tpRaid()
+	end)
 
 	-- CONFIG
 	toggleRow(pages.config, 1, "AutoSave", "Auto-save", "Save on every change")
