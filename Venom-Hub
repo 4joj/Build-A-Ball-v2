@@ -678,6 +678,33 @@ local function stagesStep()
 		end
 	end
 
+	-- stuck on this stage too long: collect every win already earned this run by
+	-- teleporting to each cleared stage's pad, then restart the climb. this runs BEFORE
+	-- the fight logic so a shielded boss (always a nearestVenom target) can't block it
+	if CFG.StageMode ~= "manual" and os.clock() - stageStart > CFG.GiveUp then
+		local lowest
+		for n in pairs(winReadySet()) do
+			if not lowest or n < lowest then
+				lowest = n
+			end
+		end
+		if lowest then
+			collectStage = lowest
+			collectSince = os.clock()
+			if uiNotify then
+				uiNotify("Stuck on " .. tostring(curTarget) .. " - collecting stage " .. tostring(lowest) .. " win")
+			end
+			return
+		end
+		if uiNotify then
+			uiNotify("Stuck on stage " .. tostring(curTarget) .. " - restarting run")
+		end
+		climbStage = math.max(1, CFG.StartStage)
+		curTarget = targetStage()
+		stageStart = os.clock()
+		return
+	end
+
 	local cf = stageCFrame(curTarget)
 	if not cf then
 		stats.status = "stage " .. tostring(curTarget) .. " has no map data"
@@ -716,31 +743,6 @@ local function stagesStep()
 		stats.status = (#foes > 0)
 			and ("stage " .. tostring(curTarget) .. " - " .. tostring(#foes) .. " enemies")
 			or ("stage " .. tostring(curTarget) .. " - shield up, holding a pillar")
-		return
-	end
-	-- stuck on this stage too long: go collect every win already earned this run by
-	-- teleporting to each cleared stage's pad, lowest first, then restart the climb
-	if CFG.StageMode ~= "manual" and os.clock() - stageStart > CFG.GiveUp then
-		local lowest
-		for n in pairs(winReadySet()) do
-			if not lowest or n < lowest then
-				lowest = n
-			end
-		end
-		if lowest then
-			collectStage = lowest
-			collectSince = os.clock()
-			if uiNotify then
-				uiNotify("Stuck on " .. tostring(curTarget) .. " - collecting win from stage " .. tostring(lowest))
-			end
-			return
-		end
-		if uiNotify then
-			uiNotify("Stuck on stage " .. tostring(curTarget) .. " - restarting run")
-		end
-		climbStage = math.max(1, CFG.StartStage)
-		curTarget = targetStage()
-		stageStart = os.clock()
 		return
 	end
 	stats.status = "stage " .. tostring(curTarget) .. " - waiting for enemies"
