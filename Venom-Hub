@@ -709,6 +709,25 @@ local function pickTarget(center, radius, root)
 			end
 		end
 	end
+	local have = {}
+	for _, e in ipairs(towers) do
+		have[e.model] = true
+	end
+	for _, fname in ipairs({ "VenomEnemies", "EnemyFx" }) do
+		local folder = Workspace:FindFirstChild(fname)
+		if folder then
+			for _, m in ipairs(folder:GetChildren()) do
+				if m:IsA("Model") and not have[m] and (m:GetAttribute("Simple") == "Tower" or m.Name == "Tower")
+					and not m:GetAttribute("Dead") and (m:GetAttribute("HP") or 1) > 0 then
+					local part = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Core") or m.PrimaryPart
+					if part and part:IsA("BasePart") and (part.Position - center).Magnitude <= radius then
+						have[m] = true
+						towers[#towers + 1] = { model = m, part = part, pos = part.Position }
+					end
+				end
+			end
+		end
+	end
 	local function nearestOf(list)
 		local best, bd = nil, math.huge
 		for _, e in ipairs(list) do
@@ -973,17 +992,20 @@ local function stagesStep()
 		stats.status = "stage " .. tostring(curTarget) .. " has no map data"
 		return
 	end
-	-- get into the stage zone so StreamingEnabled loads its enemies in
-	if (root.Position - cf.Position).Magnitude > 60 then
-		root.CFrame = cf + Vector3.new(0, 5, 0)
-		return
-	end
-	local target, _, kind, count, boss = pickTarget(cf.Position, 140, root)
-	-- nothing hittable at all: camp the nearest VenomEnemy (incl. Untouchable) so the
-	-- auto-swing lands the moment it opens up
+	-- look for something to fight FIRST, in a wide radius. towers don't move and ring
+	-- the boss, which can sit well away from ZoneCFrame; the old "snap back if >60 from
+	-- the zone" check ran first and yanked you off every tower the next tick
+	local target, _, kind, count, boss = pickTarget(cf.Position, 260, root)
 	if not target then
-		target = nearestVenom(cf.Position, 180)
+		target = nearestVenom(cf.Position, 260)
 		kind, count = "wait", 0
+	end
+	-- nothing loaded yet: get into the zone so StreamingEnabled streams its enemies in
+	if not target then
+		if (root.Position - cf.Position).Magnitude > 60 then
+			root.CFrame = cf + Vector3.new(0, 5, 0)
+			return
+		end
 	end
 	if target then
 		moveToTarget(root, target, kind, boss)
@@ -1605,7 +1627,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0518", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0519", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
