@@ -854,7 +854,39 @@ local function groundY(pos, refY)
 	groundParams.FilterDescendantsInstances = ignore
 	local top = math.max(pos.Y, refY) + 6
 	local hit = Workspace:Raycast(Vector3.new(pos.X, top, pos.Z), Vector3.new(0, -300, 0), groundParams)
-	return hit and hit.Position.Y or nil
+	if not hit or hit.Material == Enum.Material.Water then
+		return nil
+	end
+	return hit.Position.Y
+end
+
+-- a solid (non-water) floor under xz that's part of the arena, not the far-below lakebed
+local function solidGroundY(xz, refY)
+	local top = math.max(xz.Y, refY) + 6
+	local hit = Workspace:Raycast(Vector3.new(xz.X, top, xz.Z), Vector3.new(0, -300, 0), groundParams)
+	if not hit or hit.Material == Enum.Material.Water then
+		return nil
+	end
+	if top - hit.Position.Y > 70 then
+		return nil -- floor is way down; it's the lakebed/void under water, not a platform
+	end
+	return hit.Position.Y
+end
+
+-- an XZ near idealPos that actually has solid ground: start at idealPos and step back
+-- toward the player, so a boss over water is fought from the platform edge, not the water
+local function solidStandXZ(root, idealPos)
+	local toX = Vector3.new(idealPos.X, 0, idealPos.Z)
+	local back = Vector3.new(root.Position.X - toX.X, 0, root.Position.Z - toX.Z)
+	local total = back.Magnitude
+	back = total > 0.01 and back.Unit or Vector3.new(0, 0, 1)
+	for d = 0, math.min(total, 30) + 0.01, 3 do
+		local p = toX + back * d
+		if solidGroundY(Vector3.new(p.X, idealPos.Y, p.Z), root.Position.Y) then
+			return Vector3.new(p.X, idealPos.Y, p.Z)
+		end
+	end
+	return nil
 end
 
 -- every teleport the farm makes goes through here: lands you ON the floor at (x, z)
@@ -996,7 +1028,10 @@ local function moveToTarget(root, t, kind, boss)
 		local standPos = Vector3.new(t.pos.X, 0, t.pos.Z) + away.Unit * 3
 		local flat = Vector3.new(root.Position.X - standPos.X, 0, root.Position.Z - standPos.Z)
 		if flat.Magnitude > 2 then
-			safeTp(root, standPos, t.pos)
+			local solid = solidStandXZ(root, Vector3.new(standPos.X, t.pos.Y, standPos.Z))
+			if solid then
+				safeTp(root, solid, t.pos)
+			end
 		end
 		return
 	end
@@ -1008,7 +1043,11 @@ local function moveToTarget(root, t, kind, boss)
 		if dir.Magnitude < 0.01 then
 			dir = root.CFrame.LookVector
 		end
-		safeTp(root, t.pos - dir.Unit * 4, t.pos)
+		-- never dive into the water under a boss: stand on the nearest solid ground to it
+		local solid = solidStandXZ(root, t.pos - dir.Unit * 4)
+		if solid then
+			safeTp(root, solid, t.pos)
+		end
 	end
 end
 
@@ -1885,18 +1924,22 @@ task.spawn(function()
 		if CFG.AutoDepths or CFG.AutoStages or CFG.AutoClaim then
 			local r, h = hrp(), hum()
 			if r and h and h.Health > 0 then
-				if h.FloorMaterial ~= Enum.Material.Air then
+				local fm = h.FloorMaterial
+				local st = h:GetState()
+				local onSolid = fm ~= Enum.Material.Air and fm ~= Enum.Material.Water
+				local inWater = fm == Enum.Material.Water or st == Enum.HumanoidStateType.Swimming
+				if onSolid then
 					airSince = nil
-					if r.Position.Y > Workspace.FallenPartsDestroyHeight + 80 then
-						lastSafe = r.CFrame
-					end
+					lastSafe = r.CFrame -- remember every solid foothold
 				else
 					airSince = airSince or os.clock()
 				end
 				local nearVoid = r.Position.Y < Workspace.FallenPartsDestroyHeight + 60
 				local fellAfterTp = airSince and os.clock() - airSince > 1.2 and os.clock() - lastOwnTp < 4
 					and lastSafe and r.Position.Y < lastSafe.Position.Y - 30
-				if lastSafe and (nearVoid or fellAfterTp) then
+				-- in water (a boss arena over water): snap back to solid ground at once, before
+				-- the game's out-of-bounds kill lands - god mode doesn't stop that one
+				if lastSafe and (inWater or nearVoid or fellAfterTp) then
 					pcall(function()
 						r.AssemblyLinearVelocity = Vector3.zero
 					end)
@@ -2185,7 +2228,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0530", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0531", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
