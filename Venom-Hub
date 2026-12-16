@@ -497,6 +497,84 @@ end
 -- nearest VenomEnemy INCLUDING shielded/Untouchable ones (boss pillars toggle
 -- Untouchable between their destroy windows). used to pre-position so auto-attack
 -- connects the moment a pillar's window opens, instead of drifting after one kill
+-- the Choir (and any boss with a "bloom" phase) raises a shield and spawns Shield
+-- Towers: Effects.Tower -> makeSimple(model, "Tower", hp) tags them VenomEnemy with
+-- Simple="Tower" and an HP attribute. the shield only breaks when EVERY tower is dead
+-- (Brain.StepBloom: #nodes == 0). the shielded boss is still "hittable" (shield is a
+-- brain flag, not an attribute), so plain nearest-target camps the boss for 0 damage.
+-- priority: towers > adds > boss (Heavy)
+local function pickTarget(center, radius, root)
+	local towers, adds, bosses = {}, {}, {}
+	for _, m in ipairs(CollectionService:GetTagged(VENOM_ENEMY_TAG)) do
+		if enemyAlive(m) then
+			local part = enemyPart(m)
+			if part and (part.Position - center).Magnitude <= radius then
+				local e = { model = m, part = part, pos = part.Position }
+				if m:GetAttribute("Simple") == "Tower" then
+					if (m:GetAttribute("HP") or 1) > 0 then
+						towers[#towers + 1] = e
+					end
+				elseif m:GetAttribute("Heavy") then
+					bosses[#bosses + 1] = e
+				else
+					adds[#adds + 1] = e
+				end
+			end
+		end
+	end
+	local function nearestOf(list)
+		local best, bd = nil, math.huge
+		for _, e in ipairs(list) do
+			local d = (e.pos - root.Position).Magnitude
+			if d < bd then
+				bd, best = d, e
+			end
+		end
+		return best, bd
+	end
+	if #towers > 0 then
+		local t, d = nearestOf(towers)
+		return t, d, "tower", #towers, bosses[1]
+	end
+	if #adds > 0 then
+		local t, d = nearestOf(adds)
+		return t, d, "add", #adds, bosses[1]
+	end
+	if #bosses > 0 then
+		local t, d = nearestOf(bosses)
+		return t, d, "boss", #bosses, nil
+	end
+	return nil, math.huge, nil, 0, nil
+end
+
+-- claws reach 8.5 (Combat.Moves.ClawR). for a tower, stand 3 studs out on the side
+-- AWAY from the boss so the boss is out of claw range and the game's auto-hit can
+-- only pick the tower. tower HRP sits 5 studs above its base, so drop to ground level
+local function moveToTarget(root, t, kind, boss)
+	if kind == "tower" then
+		local away = boss and (t.pos - boss.pos) or (t.pos - root.Position)
+		away = Vector3.new(away.X, 0, away.Z)
+		if away.Magnitude < 0.01 then
+			away = Vector3.new(0, 0, 1)
+		end
+		local standPos = Vector3.new(t.pos.X, t.pos.Y - 2, t.pos.Z) + away.Unit * 3
+		local flat = Vector3.new(root.Position.X - standPos.X, 0, root.Position.Z - standPos.Z)
+		if flat.Magnitude > 2 then
+			root.CFrame = CFrame.lookAt(standPos, Vector3.new(t.pos.X, standPos.Y, t.pos.Z))
+		end
+		return
+	end
+	local dist = (t.pos - root.Position).Magnitude
+	if dist > BITE_REACH - 3 then
+		local dir = t.pos - root.Position
+		dir = Vector3.new(dir.X, 0, dir.Z)
+		if dir.Magnitude < 0.01 then
+			dir = root.CFrame.LookVector
+		end
+		root.CFrame = CFrame.lookAt(t.pos - dir.Unit * 4 + Vector3.new(0, 2, 0), t.pos)
+	end
+end
+
 local function nearestVenom(center, radius)
 	local best, bestD = nil, math.huge
 	for _, m in ipairs(CollectionService:GetTagged(VENOM_ENEMY_TAG)) do
@@ -762,34 +840,24 @@ local function stagesStep()
 		root.CFrame = cf + Vector3.new(0, 5, 0)
 		return
 	end
-	local foes = livingEnemies(cf.Position, 140)
-	-- target the nearest HITTABLE enemy (normal adds, or a pillar in its open window)
-	local target, tDist = nil, math.huge
-	for _, e in ipairs(foes) do
-		local d = (e.pos - root.Position).Magnitude
-		if d < tDist then
-			tDist, target = d, e
-		end
-	end
-	-- nothing hittable but the stage isn't cleared: boss shield is up between windows.
-	-- camp the nearest shielded VenomEnemy (pillar/boss) so the game's auto-swing lands
-	-- the instant it becomes destroyable, so we clear every pillar, not just the first
+	local target, _, kind, count, boss = pickTarget(cf.Position, 140, root)
+	-- nothing hittable at all: camp the nearest VenomEnemy (incl. Untouchable) so the
+	-- auto-swing lands the moment it opens up
 	if not target then
-		target, tDist = nearestVenom(cf.Position, 180)
+		target = nearestVenom(cf.Position, 180)
+		kind, count = "wait", 0
 	end
 	if target then
-		if tDist > BITE_REACH - 3 then
-			local dir = target.pos - root.Position
-			dir = Vector3.new(dir.X, 0, dir.Z)
-			if dir.Magnitude < 0.01 then
-				dir = root.CFrame.LookVector
-			end
-			local standPos = target.pos - dir.Unit * 4 + Vector3.new(0, 2, 0)
-			root.CFrame = CFrame.lookAt(standPos, target.pos)
+		moveToTarget(root, target, kind, boss)
+		if kind == "tower" then
+			stats.status = "stage " .. tostring(curTarget) .. " - breaking shield towers (" .. tostring(count) .. " left)"
+		elseif kind == "boss" then
+			stats.status = "stage " .. tostring(curTarget) .. " - boss"
+		elseif kind == "wait" then
+			stats.status = "stage " .. tostring(curTarget) .. " - holding for an opening"
+		else
+			stats.status = "stage " .. tostring(curTarget) .. " - " .. tostring(count) .. " enemies"
 		end
-		stats.status = (#foes > 0)
-			and ("stage " .. tostring(curTarget) .. " - " .. tostring(#foes) .. " enemies")
-			or ("stage " .. tostring(curTarget) .. " - shield up, holding a pillar")
 		return
 	end
 	stats.status = "stage " .. tostring(curTarget) .. " - waiting for enemies"
@@ -1040,24 +1108,11 @@ local function depthsStep()
 		stats.status = "depths: downed"
 		return
 	end
-	local foes = livingEnemies(root.Position, 220)
-	if #foes > 0 then
-		local best, bestD = nil, math.huge
-		for _, e in ipairs(foes) do
-			local d = (e.pos - root.Position).Magnitude
-			if d < bestD then
-				bestD, best = d, e
-			end
-		end
-		if best and bestD > BITE_REACH - 3 then
-			local dir = best.pos - root.Position
-			dir = Vector3.new(dir.X, 0, dir.Z)
-			if dir.Magnitude < 0.01 then
-				dir = root.CFrame.LookVector
-			end
-			root.CFrame = CFrame.lookAt(best.pos - dir.Unit * 4 + Vector3.new(0, 2, 0), best.pos)
-		end
-		stats.status = "depths: " .. tostring(#foes) .. " enemies"
+	local target, _, kind, count, boss = pickTarget(root.Position, 220, root)
+	if target then
+		moveToTarget(root, target, kind, boss)
+		stats.status = kind == "tower" and ("depths: shield towers (" .. tostring(count) .. " left)")
+			or ("depths: " .. tostring(count) .. " " .. tostring(kind == "boss" and "boss" or "enemies"))
 		return
 	end
 	-- room clear: the game fires Cleared/Next itself; we just pick a card so it won't stall
