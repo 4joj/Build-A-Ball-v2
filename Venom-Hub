@@ -514,42 +514,110 @@ local function padWins(model)
 	return best
 end
 
--- pad kind by colour: every stage you've shown has the 2x pad cyan and the regular
--- pad yellow (stage 15: 330 cyan / 165 yellow, stage 25: 10K cyan / 5.1K yellow)
-local function padColorKind(part)
-	local c = part.Color
-	if c.R > 0.6 and c.G > 0.55 and c.B < 0.45 then
-		return "regular"
+-- pad kind by colour. the glow can sit on the Pad part, the Base, a light or a
+-- Highlight, so score every coloured thing in the model: yellow = regular, cyan/blue =
+-- 2x (stage 15: 330 cyan / 165 yellow, 25: 10K / 5.1K, 31: 49K cyan / 24K yellow)
+local function colourVote(c, w, score)
+	local mx, mn = math.max(c.R, c.G, c.B), math.min(c.R, c.G, c.B)
+	local sat = mx - mn
+	if sat < 0.25 then
+		return
 	end
-	if c.B > 0.55 and c.B >= c.R then
-		return "double"
+	if c.R > 0.5 and c.G > 0.42 and c.B < 0.45 and math.abs(c.R - c.G) < 0.4 then
+		score.regular += sat * w
+	elseif c.B > 0.45 and c.B >= c.R + 0.12 then
+		score.double += sat * w
 	end
-	return nil
 end
 
--- win labels may be BillboardGuis adorned to the pad but parented elsewhere (PlayerGui)
-local function adornedWins(model)
-	local best
-	local pg = LocalPlayer:FindFirstChild("PlayerGui")
-	if not pg then
-		return nil
+local function padColorKind(model)
+	local score = { regular = 0, double = 0 }
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") and d.Transparency < 0.95 then
+			colourVote(d.Color, d.Material == Enum.Material.Neon and 2 or 1, score)
+		elseif d:IsA("Light") and d.Enabled then
+			colourVote(d.Color, 1.5, score)
+		elseif d:IsA("Highlight") and d.Enabled then
+			colourVote(d.FillColor, 1.5, score)
+			colourVote(d.OutlineColor, 1, score)
+		elseif d:IsA("ParticleEmitter") or d:IsA("Beam") then
+			local ok, cs = pcall(function()
+				return d.Color.Keypoints[1].Value
+			end)
+			if ok and cs then
+				colourVote(cs, 0.5, score)
+			end
+		end
 	end
-	for _, g in ipairs(pg:GetDescendants()) do
-		if g:IsA("BillboardGui") or g:IsA("SurfaceGui") then
-			local ad = g.Adornee
-			if ad and (ad == model or ad:IsDescendantOf(model)) then
-				for _, d in ipairs(g:GetDescendants()) do
+	if score.regular > score.double * 1.3 and score.regular > 0 then
+		return "regular", score
+	end
+	if score.double > score.regular * 1.3 and score.double > 0 then
+		return "double", score
+	end
+	return nil, score
+end
+
+-- "N Wins" labels anywhere in a model or in BillboardGuis adorned to it from PlayerGui
+local function modelWinsText(model)
+	local best
+	local function scan(root)
+		for _, d in ipairs(root:GetDescendants()) do
+			if d:IsA("TextLabel") or d:IsA("TextButton") then
+				local n = parseWins(tostring(d.Text))
+				if n and (not best or n > best) then
+					best = n
+				end
+			end
+		end
+	end
+	scan(model)
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	if pg then
+		for _, g in ipairs(pg:GetDescendants()) do
+			if g:IsA("BillboardGui") or g:IsA("SurfaceGui") then
+				local ad = g.Adornee
+				if ad and (ad == model or ad:IsDescendantOf(model)) then
+					scan(g)
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- floating "49K Wins" labels near the pads: assign each label to the pad it's closest to
+local function nearbyLabelWins(cands)
+	local labels = {}
+	for _, c in ipairs(cands) do
+		local ok, near = pcall(function()
+			return workspace:GetPartBoundsInRadius(c.part.Position, 22)
+		end)
+		if ok and near then
+			for _, bp in ipairs(near) do
+				for _, d in ipairs(bp:GetDescendants()) do
 					if d:IsA("TextLabel") or d:IsA("TextButton") then
 						local n = parseWins(tostring(d.Text))
-						if n and (not best or n > best) then
-							best = n
+						if n then
+							labels[d] = { n = n, pos = bp.Position }
 						end
 					end
 				end
 			end
 		end
 	end
-	return best
+	for _, info in pairs(labels) do
+		local best, bd
+		for _, c in ipairs(cands) do
+			local dd = (c.part.Position - info.pos).Magnitude
+			if not bd or dd < bd then
+				best, bd = c, dd
+			end
+		end
+		if best and (not best.wins or info.n > best.wins) then
+			best.wins = info.n
+		end
+	end
 end
 
 local function padSurface(model, fallback)
@@ -560,10 +628,22 @@ local function padSurface(model, fallback)
 	return fallback
 end
 
-local function winPadFor(stage, want2x)
-	if want2x == nil then
-		want2x = CFG.Use2x
+local function padStageOf(part)
+	local st = part:GetAttribute("Stage")
+	if st == nil and part.Parent then
+		st = part.Parent:GetAttribute("Stage")
 	end
+	if st == nil then
+		local m = part:FindFirstAncestorOfClass("Model")
+		st = m and m:GetAttribute("Stage")
+	end
+	return st
+end
+
+local padDecision = {} -- [stage] = { at = clock, double = part, regular = part }
+local padDumped = {}
+
+local function classifyPads(stage)
 	local seen, cands = {}, {}
 	local function add(model, part)
 		if model and part and not seen[model] then
@@ -574,25 +654,22 @@ local function winPadFor(stage, want2x)
 	local anchors = {}
 	for _, pad in ipairs(CollectionService:GetTagged("VenomWinPad")) do
 		local part = pad:IsA("BasePart") and pad or pad:FindFirstChildWhichIsA("BasePart", true)
-		local st = pad:GetAttribute("Stage")
-		if st == nil and pad.Parent then
-			st = pad.Parent:GetAttribute("Stage")
-		end
-		if part and st == stage then
+		if part and padStageOf(pad) == stage then
 			add(padModelOf(part), part)
 			anchors[#anchors + 1] = part.Position
 		end
 	end
-	-- pull in the twin pad even if it isn't tagged / has no Stage attribute
+	-- the twin pad, even untagged - but never another stage's pad
 	for _, pos in ipairs(anchors) do
 		local ok, near = pcall(function()
-			return workspace:GetPartBoundsInRadius(pos, 45)
+			return workspace:GetPartBoundsInRadius(pos, 40)
 		end)
 		if ok and near then
 			for _, bp in ipairs(near) do
 				if bp.Name == "Pad" then
 					local m = bp:FindFirstAncestorOfClass("Model")
-					if m and m.Name == "WinPad" then
+					local st = padStageOf(bp)
+					if m and m.Name == "WinPad" and (st == nil or st == stage) then
 						add(m, bp)
 					end
 				end
@@ -600,53 +677,103 @@ local function winPadFor(stage, want2x)
 		end
 	end
 	if #cands == 0 then
-		return nil
+		return nil, "no pad found"
 	end
-	-- 1) price label = 2x pad
-	local decided = false
+	-- 1) price tag
 	for _, c in ipairs(cands) do
-		c.double = padIsDouble(c.model) or nil
-		if c.double then
-			decided = true
+		if padIsDouble(c.model) then
+			c.kind = "double"
 		end
 	end
-	-- 2) colour: cyan = 2x, yellow = regular
-	if not decided then
+	-- 2) colour
+	for _, c in ipairs(cands) do
+		if not c.kind then
+			c.kind, c.score = padColorKind(c.model)
+		end
+	end
+	-- 3) payout labels: own model / adorned / floating nearby. bigger = 2x
+	local need = false
+	for _, c in ipairs(cands) do
+		if not c.kind then
+			need = true
+		end
+	end
+	if need and #cands >= 2 then
 		for _, c in ipairs(cands) do
-			local k = padColorKind(c.part)
-			if k then
-				c.double = (k == "double")
-				decided = true
-			end
+			c.wins = modelWinsText(c.model)
 		end
-	end
-	-- 3) payout labels (inside the model or adorned from PlayerGui): bigger = 2x
-	if not decided and #cands >= 2 then
+		nearbyLabelWins(cands)
 		local hi, lo = -1, math.huge
 		for _, c in ipairs(cands) do
-			c.wins = padWins(c.model) or adornedWins(c.model) or 0
-			hi = math.max(hi, c.wins)
-			lo = math.min(lo, c.wins)
+			if c.wins then
+				hi = math.max(hi, c.wins)
+				lo = math.min(lo, c.wins)
+			end
 		end
 		if hi > lo then
 			for _, c in ipairs(cands) do
-				c.double = (c.wins == hi)
+				if c.wins then
+					c.kind = (c.wins == hi) and "double" or "regular"
+				end
 			end
-			decided = true
 		end
 	end
-	if #cands >= 2 and not decided then
+	-- 4) a pair where exactly one side is known: the other one is the opposite
+	if #cands == 2 then
+		local a, b = cands[1], cands[2]
+		if a.kind and not b.kind then
+			b.kind = a.kind == "double" and "regular" or "double"
+		elseif b.kind and not a.kind then
+			a.kind = b.kind == "double" and "regular" or "double"
+		elseif a.kind and a.kind == b.kind then
+			a.kind, b.kind = nil, nil -- contradiction, don't trust either
+		end
+	end
+	local out = { at = os.clock() }
+	for _, c in ipairs(cands) do
+		if c.kind == "double" and not out.double then
+			out.double = c.part
+		elseif c.kind == "regular" and not out.regular then
+			out.regular = c.part
+		end
+	end
+	if not out.regular and not padDumped[stage] then
+		padDumped[stage] = true
+		warn("[VenomHub] can't tell stage " .. stage .. " win pads apart - paste this to 1xjo:")
+		for i, c in ipairs(cands) do
+			local col = c.part.Color
+			warn(("  pad %d: %s | kind=%s | colour=%.2f,%.2f,%.2f mat=%s | wins=%s | score r=%.2f d=%.2f"):format(
+				i, c.model:GetFullName(), tostring(c.kind), col.R, col.G, col.B, tostring(c.part.Material),
+				tostring(c.wins), c.score and c.score.regular or -1, c.score and c.score.double or -1))
+			for _, d in ipairs(c.model:GetDescendants()) do
+				if d:IsA("BasePart") or d:IsA("Light") or d:IsA("Highlight") or d:IsA("TextLabel") or d:IsA("BillboardGui") then
+					local extra = d:IsA("BasePart") and ("%.2f,%.2f,%.2f t=%.2f"):format(d.Color.R, d.Color.G, d.Color.B, d.Transparency)
+						or (d:IsA("TextLabel") and d.Text or "")
+					warn("     ", d.ClassName, d.Name, extra)
+				end
+			end
+		end
+	end
+	return out, (#cands .. " pads")
+end
+
+local function winPadFor(stage, want2x)
+	if want2x == nil then
+		want2x = CFG.Use2x
+	end
+	local dec = padDecision[stage]
+	if not dec or os.clock() - dec.at > 15 or (dec.regular and not dec.regular.Parent) or (dec.double and not dec.double.Parent) then
+		dec = classifyPads(stage)
+		padDecision[stage] = dec
+	end
+	if not dec then
 		return nil
 	end
-	for _, c in ipairs(cands) do
-		if c.double ~= nil and c.double == want2x then
-			return c.part
-		end
-	end
 	if want2x then
-		return cands[1].part
+		return dec.double or dec.regular
 	end
-	return nil
+	-- 2x off: only ever a pad we positively know is the regular one
+	return dec.regular
 end
 
 local curTarget, collectStage, collectSince = nil, nil, 0
@@ -1399,7 +1526,9 @@ local function claimStep(force)
 		if cf and (root.Position - cf.Position).Magnitude > 60 then
 			root.CFrame = cf + Vector3.new(0, 5, 0)
 		end
-		stats.status = "claim: loading stage " .. tostring(claimTarget)
+		local d = padDecision[claimTarget]
+		stats.status = (d and not d.regular and not CFG.Use2x) and ("claim: stage " .. tostring(claimTarget) .. " - can't tell pads apart (F9)")
+			or ("claim: loading stage " .. tostring(claimTarget))
 		return
 	end
 	stats.status = "claim: collecting stage " .. tostring(claimTarget)
@@ -1795,7 +1924,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0523", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0524", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
