@@ -1275,6 +1275,39 @@ local function claimStep(force)
 			if force and uiNotify then
 				uiNotify(CFG.ClaimStage == 0 and "No wins ready to claim" or ("Stage " .. CFG.ClaimStage .. " has no win ready yet"))
 			end
+			-- nothing to claim yet: with Auto-attack on, go earn it. fight the chosen stage
+			-- (or whatever's around you on "All") until it clears, then the next tick claims
+			if not force and CFG.AutoAttack then
+				setGameAutoAttack(true)
+				local fightStage = CFG.ClaimStage ~= 0 and CFG.ClaimStage or nil
+				local cf = fightStage and stageCFrame(fightStage)
+				local center = cf and cf.Position or root.Position
+				local radius = cf and 260 or 120
+				local target, _, kind, count, boss = pickTarget(center, radius, root)
+				if not target and cf then
+					target = nearestVenom(center, radius)
+					kind, count = "wait", 0
+				end
+				if target then
+					moveToTarget(root, target, kind, boss)
+					local where = fightStage and ("stage " .. fightStage) or "here"
+					if kind == "tower" then
+						stats.status = "claim: " .. where .. " - shield towers (" .. tostring(count) .. " left)"
+					elseif kind == "wait" then
+						stats.status = "claim: " .. where .. " - holding for an opening"
+					else
+						stats.status = "claim: fighting " .. where .. " (" .. tostring(count) .. ")"
+					end
+				elseif cf then
+					if (root.Position - cf.Position).Magnitude > 60 then
+						root.CFrame = cf + Vector3.new(0, 5, 0)
+					end
+					stats.status = stageReady(fightStage) and ("claim: stage " .. fightStage .. " - waiting for enemies")
+						or ("claim: stage " .. fightStage .. " on replay cooldown")
+				else
+					stats.status = "claim: no enemies nearby"
+				end
+			end
 			return
 		end
 		claimSince = os.clock()
@@ -1698,7 +1731,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0520", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0521", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
@@ -2197,7 +2230,7 @@ local function buildMenu()
 		CFG.ClaimStage = math.clamp(CFG.ClaimStage + d, 0, 90)
 		claimTarget = nil
 	end)
-	toggleRow(pages.farm, 15, "AutoClaim", "Auto-claim wins", "Claim the chosen stage whenever it's ready (auto-stages off)", function(on)
+	toggleRow(pages.farm, 15, "AutoClaim", "Auto-claim wins", "Claim when ready; with Auto-attack on it fights the stage too", function(on)
 		if not on then
 			claimTarget = nil
 		end
