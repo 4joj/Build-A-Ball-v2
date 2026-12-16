@@ -839,6 +839,8 @@ local groundParams = RaycastParams.new()
 groundParams.FilterType = Enum.RaycastFilterType.Exclude
 groundParams.RespectCanCollide = true
 local lastOwnTp = 0
+local holdCFrame = nil
+local holdUntil = 0
 local function groundY(pos, refY)
 	local ignore = {}
 	local ch = LocalPlayer.Character
@@ -907,6 +909,7 @@ end
 
 local lastZoneHop = 0
 local function enterZone(root, cf)
+	holdCFrame = nil
 	local flat = Vector3.new(root.Position.X - cf.Position.X, 0, root.Position.Z - cf.Position.Z).Magnitude
 	if flat <= 8 or os.clock() - lastZoneHop < 3 then
 		return
@@ -1033,6 +1036,7 @@ local function moveToTarget(root, t, kind, boss)
 				safeTp(root, solid, t.pos)
 			end
 		end
+		holdCFrame, holdUntil = root.CFrame, os.clock() + 1.2
 		return
 	end
 	-- horizontal distance: claws/auto-hit measure flat range, a sunk boss still counts
@@ -1048,6 +1052,10 @@ local function moveToTarget(root, t, kind, boss)
 		if solid then
 			safeTp(root, solid, t.pos)
 		end
+	end
+	-- pin here so a knockback can't push us off into the water while we attack
+	if solidGroundY(root.Position, root.Position.Y) then
+		holdCFrame, holdUntil = root.CFrame, os.clock() + 1.2
 	end
 end
 
@@ -1171,6 +1179,7 @@ end
 
 local function stagesStep()
 	setGameAutoAttack(true)
+	holdCFrame = nil
 	local root = hrp()
 	if not root then
 		return
@@ -1680,6 +1689,7 @@ local function claimLockedStage(root)
 end
 
 local function waitAtSpawn(root, stage)
+	holdCFrame = nil
 	local sp = spawnFor(stage)
 	if sp and (root.Position - sp.Position).Magnitude > 25 then
 		lastOwnTp = os.clock()
@@ -1695,6 +1705,7 @@ end
 
 local function claimFight(root)
 	setGameAutoAttack(true)
+	holdCFrame = nil
 	local fightStage = claimLockedStage(root)
 	-- on its replay timer: sit at spawn until it's back
 	if not stageReady(fightStage) then
@@ -1804,6 +1815,7 @@ end
 local function depthsStep()
 	-- dying wipes a depths run, so god mode is forced on while this farms
 	setGameGod(true)
+	holdCFrame = nil
 	local root = hrp()
 	if not root then
 		return
@@ -1874,6 +1886,21 @@ RunService.Heartbeat:Connect(function()
 				setGameGod(true)
 			end
 			h.Health = h.MaxHealth
+		end
+	end
+	-- footing lock: while fighting, pin the character to the solid spot moveToTarget chose,
+	-- every frame. a boss knockback can't shove you off the platform into the water, and a
+	-- bad landing is undone in one frame instead of after a 0.2s loop (too slow for the kill)
+	if holdCFrame and os.clock() < holdUntil and (CFG.AutoStages or CFG.AutoClaim or CFG.AutoDepths) then
+		local r = hrp()
+		if r then
+			local off = (r.Position - holdCFrame.Position).Magnitude
+			if off > 1.5 then
+				pcall(function()
+					r.AssemblyLinearVelocity = Vector3.zero
+				end)
+				r.CFrame = holdCFrame
+			end
 		end
 	end
 	if CFG.Noclip then
@@ -2228,7 +2255,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0531", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0532", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
