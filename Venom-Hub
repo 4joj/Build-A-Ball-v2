@@ -1577,50 +1577,91 @@ local function nearestStageToMe(root)
 	return best, bd
 end
 
--- which stage to fight when nothing is ready to claim:
--- chosen stage, or on "All" the stage you're standing in (Manual stage if you're in
--- the lobby). if it's on replay cooldown, drop to the highest lower stage that isn't
-local function claimFightStage(root)
+-- spawn of a stage's world: Maps.LobbyOf(world) -> its SpawnLocation (or the lobby's
+-- pivot). cached per world; falls back to any SpawnLocation in that world
+local spawnCache = {}
+local function spawnFor(stage)
+	local w
+	if Maps and Maps.WorldOfStage then
+		local ok, v = pcall(Maps.WorldOfStage, stage)
+		w = ok and v or nil
+	end
+	w = w or myWorld() or 1
+	local hit = spawnCache[w]
+	if hit and hit.Parent then
+		return hit.CFrame
+	end
+	local lobby
+	pcall(function()
+		lobby = Maps.LobbyOf(w)
+	end)
+	if lobby then
+		local sp = lobby:FindFirstChildWhichIsA("SpawnLocation", true)
+		if sp then
+			spawnCache[w] = sp
+			return sp.CFrame
+		end
+		local ok, cf = pcall(function()
+			return lobby:GetPivot()
+		end)
+		if ok and cf then
+			return cf
+		end
+	end
+	for _, d in ipairs(Workspace:GetDescendants()) do
+		if d:IsA("SpawnLocation") and worldAtPos(d.Position) == w then
+			spawnCache[w] = d
+			return d.CFrame
+		end
+	end
+	return nil
+end
+
+-- claim mode sticks to ONE stage (re-picking every tick made it bounce). it fights it,
+-- claims it, then sits at spawn until the stage can be played again and goes back.
+-- waiting at spawn also counts as leaving the zone, which the game needs before it
+-- resets a cleared stage (RestAfterClear 60s / ReplayAfter 32s after the claim)
+local claimLock, claimLockCfg = nil, nil
+local claimZoneSince = nil
+local function claimLockedStage(root)
+	if claimLock and claimLockCfg == CFG.ClaimStage then
+		return claimLock
+	end
 	local base = CFG.ClaimStage
 	if base == 0 then
 		local n, d = nearestStageToMe(root)
-		if n and d and d < 200 then
-			base = n
-		else
-			base = math.max(1, CFG.ManualStage)
-		end
+		base = (n and d and d < 200) and n or math.max(1, CFG.ManualStage)
 	end
-	-- chosen stage past your progress: fight the furthest stage you can open instead,
-	-- clearing it opens the next one, so it works its way up to the one you picked
+	-- past your progress: fight the furthest stage you can open, it opens the next
 	while base > 1 and not stageUnlocked(base) do
 		base -= 1
 	end
-	if stageReady(base) then
-		return base
-	end
-	for n = base - 1, 1, -1 do
-		if stageReady(n) then
-			return n
-		end
-	end
+	claimLock, claimLockCfg, claimZoneSince = base, CFG.ClaimStage, nil
 	return base
 end
 
--- pick the claim-fight stage ONCE and stick to it. re-picking every tick ("nearest stage
--- to me" on All changes the moment you're teleported) made it bounce between stages
-local claimLock, claimLockCfg = nil, nil
-local function claimLockedStage(root)
-	if claimLock and claimLockCfg == CFG.ClaimStage and stageReady(claimLock) and not stageCountedReady(claimLock) then
-		return claimLock
+local function waitAtSpawn(root, stage)
+	local sp = spawnFor(stage)
+	if sp and (root.Position - sp.Position).Magnitude > 25 then
+		lastOwnTp = os.clock()
+		pcall(function()
+			root.AssemblyLinearVelocity = Vector3.zero
+		end)
+		root.CFrame = sp + Vector3.new(0, 4, 0)
 	end
-	claimLock = claimFightStage(root)
-	claimLockCfg = CFG.ClaimStage
-	return claimLock
+	claimZoneSince = nil
+	local left = math.max(0, math.ceil((cooldownUntil[stage] or 0) - os.clock()))
+	stats.status = "claim: stage " .. stage .. " ready in " .. left .. "s - waiting at spawn"
 end
 
 local function claimFight(root)
 	setGameAutoAttack(true)
 	local fightStage = claimLockedStage(root)
+	-- on its replay timer: sit at spawn until it's back
+	if not stageReady(fightStage) then
+		waitAtSpawn(root, fightStage)
+		return
+	end
 	local cf = stageCFrame(fightStage)
 	if not cf then
 		stats.status = "claim: stage " .. tostring(fightStage) .. " has no map data"
@@ -1632,6 +1673,7 @@ local function claimFight(root)
 		kind, count = "wait", 0
 	end
 	if target then
+		claimZoneSince = nil
 		moveToTarget(root, target, kind, boss)
 		if kind == "tower" then
 			stats.status = "claim: stage " .. fightStage .. " - shield towers (" .. tostring(count) .. " left)"
@@ -1642,19 +1684,22 @@ local function claimFight(root)
 		end
 		return
 	end
-	-- nothing spawned: stand inside the zone on the floor so the encounter starts, and
-	-- step out now and then so a cleared stage resets for replay
+	-- nothing spawned: stand inside the zone so the encounter starts
 	enterZone(root, cf)
-	nudgeReplay(root, cf)
-	local picked = CFG.ClaimStage ~= 0 and CFG.ClaimStage ~= fightStage and not stageUnlocked(CFG.ClaimStage)
-	if picked then
-		stats.status = "claim: " .. CFG.ClaimStage .. " locked - working up from stage " .. fightStage
-	elseif os.clock() - lastLeaveHop < 6 then
-		stats.status = "claim: stage " .. fightStage .. " - stepping out so it resets"
-	else
-		stats.status = stageReady(fightStage) and ("claim: stage " .. fightStage .. " - waiting for enemies")
-			or ("claim: stage " .. fightStage .. " on replay cooldown")
+	local flat = Vector3.new(root.Position.X - cf.Position.X, 0, root.Position.Z - cf.Position.Z).Magnitude
+	if flat <= 30 then
+		claimZoneSince = claimZoneSince or os.clock()
 	end
+	-- 8s in the zone and still nothing: the game still has it on its own replay timer
+	-- (e.g. cleared before the script saw it). go wait at spawn for a replay window
+	if claimZoneSince and os.clock() - claimZoneSince > 8 then
+		cooldownUntil[fightStage] = os.clock() + replayAfter(fightStage) + 3
+		waitAtSpawn(root, fightStage)
+		return
+	end
+	local picked = CFG.ClaimStage ~= 0 and CFG.ClaimStage ~= fightStage
+	stats.status = picked and ("claim: " .. CFG.ClaimStage .. " locked - working up from stage " .. fightStage)
+		or ("claim: stage " .. fightStage .. " - waiting for enemies")
 end
 
 local function claimStep(force)
@@ -1667,6 +1712,8 @@ local function claimStep(force)
 			claimTarget = readyStagesSorted()[1]
 		elseif stageCountedReady(CFG.ClaimStage) and os.clock() >= (claimFailUntil[CFG.ClaimStage] or 0) then
 			claimTarget = CFG.ClaimStage
+		elseif claimLock and stageCountedReady(claimLock) and os.clock() >= (claimFailUntil[claimLock] or 0) then
+			claimTarget = claimLock -- the stepping-stone stage it just cleared on the way up
 		end
 		if not claimTarget then
 			if force and uiNotify then
@@ -1687,6 +1734,9 @@ local function claimStep(force)
 			uiNotify("Claimed stage " .. tostring(claimTarget) .. " win")
 		end
 		cooldownUntil[claimTarget] = os.clock() + replayAfter(claimTarget)
+		if claimLock == claimTarget and CFG.ClaimStage ~= 0 and claimLock ~= CFG.ClaimStage then
+			claimLock = nil -- that was a stepping stone toward the chosen stage
+		end
 		claimTarget = nil
 		return
 	end
@@ -2135,7 +2185,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0529", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0530", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
@@ -2635,7 +2685,7 @@ local function buildMenu()
 		CFG.ClaimStage = math.clamp(CFG.ClaimStage + d, 0, 90)
 		claimTarget = nil
 	end)
-	toggleRow(pages.farm, 15, "AutoClaim", "Auto-claim wins", "Claim when ready; with Auto-attack on it fights the stage too", function(on)
+	toggleRow(pages.farm, 15, "AutoClaim", "Auto-claim wins", "Claim when ready; with Auto-attack it fights, then waits at spawn", function(on)
 		if not on then
 			claimTarget = nil
 		end
