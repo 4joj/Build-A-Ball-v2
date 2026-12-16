@@ -484,10 +484,27 @@ local function padIsDouble(model)
 	return false
 end
 
+-- labels use short numbers ("5.1K Wins", "10K Wins", "2.4M Wins"), so read the suffix
+local SUFFIX = { k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18 }
+local function parseWins(t)
+	local clean = t:gsub(",", ""):gsub("<[^>]->", "")
+	local num, suf = clean:match("([%d%.]+)%s*(%a*)%s*[Ww][Ii][Nn][Ss]?")
+	local n = tonumber(num)
+	if not n then
+		return nil
+	end
+	suf = (suf or ""):lower()
+	if suf:sub(-3) == "win" then
+		suf = ""
+	end
+	local mult = SUFFIX[suf] or SUFFIX[suf:sub(1, 1)] or 1
+	return n * mult
+end
+
 local function padWins(model)
 	local best
 	for _, t in ipairs(padTexts(model)) do
-		local n = tonumber((t:gsub(",", "")):match("(%d+)%s*[Ww]ins?"))
+		local n = parseWins(t)
 		if n and (not best or n > best) then
 			best = n
 		end
@@ -558,6 +575,16 @@ local function winPadFor(stage, want2x)
 				c.double = (c.wins == hi)
 			end
 		end
+	end
+	-- still can't tell a pair apart: don't guess, a wrong guess steps on the 2x pad
+	local decided = false
+	for _, c in ipairs(cands) do
+		if c.double then
+			decided = true
+		end
+	end
+	if #cands >= 2 and not decided then
+		return nil
 	end
 	for _, c in ipairs(cands) do
 		if c.double == want2x then
