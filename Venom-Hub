@@ -63,6 +63,7 @@ end
 local CFG = {
 	AutoTrain = false,
 	ChamberForce = 0,
+	TrainMyWorld = true,
 	AutoEvolve = false,
 	AutoAttack = false,
 	AutoStages = false,
@@ -325,12 +326,48 @@ local function chamberPad(m)
 	return part and part.CFrame
 end
 
+-- which world a position is in: Maps.WorldAt splits the map by X (WORLD2_X..WORLD6_X)
+local function worldAtPos(pos)
+	if Maps and Maps.WorldAt then
+		local ok, w = pcall(Maps.WorldAt, pos)
+		if ok and type(w) == "number" then
+			return w
+		end
+	end
+	return nil
+end
+
+-- the world you're standing in (position first; the player's "World" attribute as backup)
+local function myWorld()
+	local r = hrp()
+	local w = r and worldAtPos(r.Position)
+	if w then
+		return w
+	end
+	local a = LocalPlayer:GetAttribute("World")
+	return type(a) == "number" and a or nil
+end
+
+-- a chamber's world: where its model actually sits, else Training.Chambers[i].world (nil = 1)
+local function chamberWorld(m, idx)
+	local cf = chamberPad(m)
+	local w = cf and worldAtPos(cf.Position)
+	if w then
+		return w
+	end
+	local cfg = Training and Training.Chambers and Training.Chambers[idx]
+	return (cfg and cfg.world) or 1
+end
+
 local function bestChamber()
 	local best, bestMult, bestIdx
 	local lowest, lowIdx
+	-- "Best" used to mean best anywhere, so in world 3 without the 22 evolves for the
+	-- Crypt Organ it dragged you to world 2's Thunder Stack. stay in your world by default
+	local w = (CFG.TrainMyWorld and CFG.ChamberForce == 0) and myWorld() or nil
 	for _, m in ipairs(CollectionService:GetTagged("SoundChamber")) do
 		local idx = m:GetAttribute("Chamber")
-		if type(idx) == "number" then
+		if type(idx) == "number" and (not w or chamberWorld(m, idx) == w) then
 			if lowIdx == nil or idx < lowIdx then
 				lowest, lowIdx = m, idx
 			end
@@ -365,7 +402,9 @@ local function trainStep()
 	end
 	local m, n = bestChamber()
 	if not m then
-		stats.status = CFG.ChamberForce > 0 and "forced chamber not found" or "no chamber found"
+		local w = CFG.TrainMyWorld and myWorld()
+		stats.status = CFG.ChamberForce > 0 and "forced chamber not found"
+			or (w and ("no chamber in world " .. w .. " - turn off 'My world only'") or "no chamber found")
 		return
 	end
 	local cf = chamberPad(m)
@@ -380,7 +419,7 @@ local function trainStep()
 		joinedChamber = n
 		fireEvent("Train", "Joined")
 	end
-	stats.status = "training on chamber " .. tostring(n)
+	stats.status = "training on chamber " .. tostring(n) .. (CFG.TrainMyWorld and myWorld() and (" (world " .. myWorld() .. ")") or "")
 	stats.trained += 1
 end
 
@@ -2049,7 +2088,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0525", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0526", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
@@ -2478,6 +2517,7 @@ local function buildMenu()
 	end, function(d)
 		CFG.ChamberForce = math.clamp(CFG.ChamberForce + d, 0, 50)
 	end)
+	toggleRow(pages.farm, 0, "TrainMyWorld", "My world only", "Train in the world you're in, never drag you to another")
 	toggleRow(pages.farm, 3, "AutoEvolve", "Auto-evolve", "Evolve the moment it's ready")
 	local evoCard = card(pages.farm, 4, 52)
 	label(evoCard, "Evolve now", 12, Enum.Font.GothamBold, T.text, {
