@@ -818,6 +818,47 @@ end
 -- (EncounterController.stepStages). being "within 60 of the zone centre" isn't enough:
 -- you can stand at the stage sign forever and nothing spawns. so drop onto the zone
 -- centre and let the character land; retry every 3s
+-- floor under a point. bosses can sink/burrow below the floor (Christmas depths), so
+-- standing at their body height drops you under the map. ray down from just above the
+-- higher of you/them, ignoring characters and enemy/fx folders; no floor -> keep height
+local groundParams = RaycastParams.new()
+groundParams.FilterType = Enum.RaycastFilterType.Exclude
+groundParams.RespectCanCollide = true
+local lastOwnTp = 0
+local function groundY(pos, refY)
+	local ignore = {}
+	local ch = LocalPlayer.Character
+	if ch then
+		ignore[#ignore + 1] = ch
+	end
+	for _, n in ipairs({ "VenomEnemies", "EnemyFx", "CombatFx" }) do
+		local f = Workspace:FindFirstChild(n)
+		if f then
+			ignore[#ignore + 1] = f
+		end
+	end
+	groundParams.FilterDescendantsInstances = ignore
+	local top = math.max(pos.Y, refY) + 6
+	local hit = Workspace:Raycast(Vector3.new(pos.X, top, pos.Z), Vector3.new(0, -300, 0), groundParams)
+	return hit and hit.Position.Y or nil
+end
+
+-- every teleport the farm makes goes through here: lands you ON the floor at (x, z)
+local function safeTp(root, xz, lookAt)
+	local gy = groundY(xz, root.Position.Y)
+	local y = gy and (gy + 3) or root.Position.Y
+	local at = Vector3.new(xz.X, y, xz.Z)
+	lastOwnTp = os.clock()
+	pcall(function()
+		root.AssemblyLinearVelocity = Vector3.zero
+	end)
+	if lookAt then
+		root.CFrame = CFrame.lookAt(at, Vector3.new(lookAt.X, y, lookAt.Z))
+	else
+		root.CFrame = CFrame.new(at)
+	end
+end
+
 local lastZoneHop = 0
 local function enterZone(root, cf)
 	local flat = Vector3.new(root.Position.X - cf.Position.X, 0, root.Position.Z - cf.Position.Z).Magnitude
@@ -825,10 +866,7 @@ local function enterZone(root, cf)
 		return
 	end
 	lastZoneHop = os.clock()
-	pcall(function()
-		root.AssemblyLinearVelocity = Vector3.zero
-	end)
-	root.CFrame = CFrame.new(cf.Position + Vector3.new(0, 4, 0))
+	safeTp(root, cf.Position)
 end
 
 -- the Choir (and any boss with a "bloom" phase) raises a shield and spawns Shield
@@ -910,21 +948,22 @@ local function moveToTarget(root, t, kind, boss)
 		if away.Magnitude < 0.01 then
 			away = Vector3.new(0, 0, 1)
 		end
-		local standPos = Vector3.new(t.pos.X, t.pos.Y - 2, t.pos.Z) + away.Unit * 3
+		local standPos = Vector3.new(t.pos.X, 0, t.pos.Z) + away.Unit * 3
 		local flat = Vector3.new(root.Position.X - standPos.X, 0, root.Position.Z - standPos.Z)
 		if flat.Magnitude > 2 then
-			root.CFrame = CFrame.lookAt(standPos, Vector3.new(t.pos.X, standPos.Y, t.pos.Z))
+			safeTp(root, standPos, t.pos)
 		end
 		return
 	end
-	local dist = (t.pos - root.Position).Magnitude
-	if dist > BITE_REACH - 3 then
+	-- horizontal distance: claws/auto-hit measure flat range, a sunk boss still counts
+	local flatD = Vector3.new(t.pos.X - root.Position.X, 0, t.pos.Z - root.Position.Z).Magnitude
+	if flatD > BITE_REACH - 3 then
 		local dir = t.pos - root.Position
 		dir = Vector3.new(dir.X, 0, dir.Z)
 		if dir.Magnitude < 0.01 then
 			dir = root.CFrame.LookVector
 		end
-		root.CFrame = CFrame.lookAt(t.pos - dir.Unit * 4 + Vector3.new(0, 2, 0), t.pos)
+		safeTp(root, t.pos - dir.Unit * 4, t.pos)
 	end
 end
 
@@ -1334,54 +1373,107 @@ local function depthsDowned()
 	return LocalPlayer:GetAttribute("DepthsDown") ~= nil
 end
 
--- the card picker is a ScreenGui "DepthsCardPicker" with Card1/2/3 buttons; the real
--- card ids only exist in the live server payload, so we fire the game's own button
--- instead of inventing a Pick payload
-local function pickDepthsCard()
-	local gui
-	pcall(function()
-		local root = (gethui and gethui()) or LocalPlayer:FindFirstChild("PlayerGui")
-		gui = root and root:FindFirstChild("DepthsCardPicker")
+-- card picker = ScreenGui "DepthsCardPicker" in PlayerGui (CardPicker.lua). two builds:
+--  template: Main.Cards.Card1..3, each card button carries a "CardId" attribute; the
+--   picker only accepts a pick while its "Phase" attribute is "choosing"; Select() with
+--   FinalizeSeconds = 0 finalizes on its own
+--  fallback: plain TextButtons named by card id
+-- both also take keys 1/2/3. we fire the card's own Activated (the game's handler sends
+-- the real Pick), falling back to a 1/2/3 key press. rarer card first; if a pick didn't
+-- close the picker (e.g. it was the swap card) the next try moves to another card
+local RARITY_RANK = { legendary = 5, mythic = 5, epic = 4, rare = 3, uncommon = 2, common = 1 }
+local pickTries = setmetatable({}, { __mode = "k" })
+
+local function findCardPicker()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local gui = pg and pg:FindFirstChild("DepthsCardPicker")
+	if not gui and gethui then
+		pcall(function()
+			gui = gethui():FindFirstChild("DepthsCardPicker")
+		end)
+	end
+	if gui and gui:IsA("ScreenGui") and gui.Enabled then
+		return gui
+	end
+	return nil
+end
+
+local function pressKey(code)
+	local ok = pcall(function()
+		local vim = game:GetService("VirtualInputManager")
+		vim:SendKeyEvent(true, code, false, game)
+		task.wait(0.05)
+		vim:SendKeyEvent(false, code, false, game)
 	end)
+	return ok
+end
+
+local function pickDepthsCard()
+	local gui = findCardPicker()
 	if not gui then
 		return false
 	end
-	local btn
-	for _, d in ipairs(gui:GetDescendants()) do
-		if d:IsA("GuiButton") and d.Visible and tostring(d.Name):match("^Card") then
-			btn = d
-			break
-		end
+	local phase = gui:GetAttribute("Phase")
+	if phase ~= nil and phase ~= "choosing" then
+		return false -- still dealing / already finalizing
 	end
-	if not btn then
-		for _, d in ipairs(gui:GetDescendants()) do
-			if d:IsA("GuiButton") and d.Visible then
-				btn = d
-				break
+	local cards = {}
+	for _, d in ipairs(gui:GetDescendants()) do
+		if d:IsA("GuiButton") and d.Visible and d.Active ~= false then
+			local id = d:GetAttribute("CardId")
+			if id or (phase == nil and d:IsA("TextButton") and d.Parent and d.Parent:IsA("Frame") and d.Selectable) then
+				local slot = d.LayoutOrder
+				local holder = d:FindFirstAncestorWhichIsA("GuiObject")
+				while holder and holder ~= gui do
+					local n = tonumber(tostring(holder.Name):match("^Card(%d)$"))
+					if n then
+						slot = n
+						break
+					end
+					holder = holder.Parent
+				end
+				local rar = tostring(d:GetAttribute("Rarity") or ""):lower()
+				cards[#cards + 1] = { btn = d, slot = slot, rank = RARITY_RANK[rar] or 0 }
 			end
 		end
 	end
-	if not btn then
+	if #cards == 0 then
 		return false
 	end
+	table.sort(cards, function(x, y)
+		if x.rank ~= y.rank then
+			return x.rank > y.rank
+		end
+		return (x.slot or 9) < (y.slot or 9)
+	end)
+	local tries = (pickTries[gui] or 0) + 1
+	pickTries[gui] = tries
+	local c = cards[((tries - 1) % #cards) + 1]
 	local fired = false
 	pcall(function()
 		if firesignal then
-			firesignal(btn.Activated)
+			firesignal(c.btn.Activated)
 			fired = true
 		end
 	end)
 	if not fired then
 		pcall(function()
 			if getconnections then
-				for _, c in ipairs(getconnections(btn.Activated)) do
-					if c.Fire then
-						c:Fire()
+				for _, con in ipairs(getconnections(c.btn.Activated)) do
+					if con.Fire then
+						con:Fire()
+						fired = true
+					elseif con.Function then
+						con.Function()
+						fired = true
 					end
 				end
-				fired = true
 			end
 		end)
+	end
+	if not fired and c.slot and c.slot >= 1 and c.slot <= 3 then
+		local keys = { Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three }
+		fired = pressKey(keys[c.slot])
 	end
 	return fired
 end
@@ -1643,6 +1735,39 @@ task.spawn(function()
 		end
 		if CFG.AutoDepths then
 			depthsStep()
+		end
+	end
+end)
+
+-- void guard: if one of OUR teleports left you falling (under the map), put you back on
+-- the last floor you stood on. only reacts within 4s of a farm teleport, or right at the
+-- kill plane, so depths floor drops / your own jumps are left alone
+task.spawn(function()
+	local lastSafe, airSince = nil, nil
+	while running do
+		task.wait(0.2)
+		if CFG.AutoDepths or CFG.AutoStages or CFG.AutoClaim then
+			local r, h = hrp(), hum()
+			if r and h and h.Health > 0 then
+				if h.FloorMaterial ~= Enum.Material.Air then
+					airSince = nil
+					if r.Position.Y > Workspace.FallenPartsDestroyHeight + 80 then
+						lastSafe = r.CFrame
+					end
+				else
+					airSince = airSince or os.clock()
+				end
+				local nearVoid = r.Position.Y < Workspace.FallenPartsDestroyHeight + 60
+				local fellAfterTp = airSince and os.clock() - airSince > 1.2 and os.clock() - lastOwnTp < 4
+					and lastSafe and r.Position.Y < lastSafe.Position.Y - 30
+				if lastSafe and (nearVoid or fellAfterTp) then
+					pcall(function()
+						r.AssemblyLinearVelocity = Vector3.zero
+					end)
+					r.CFrame = lastSafe + Vector3.new(0, 3, 0)
+					airSince = nil
+				end
+			end
 		end
 	end
 end)
@@ -1924,7 +2049,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0524", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0525", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
