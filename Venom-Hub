@@ -686,6 +686,24 @@ end
 -- nearest VenomEnemy INCLUDING shielded/Untouchable ones (boss pillars toggle
 -- Untouchable between their destroy windows). used to pre-position so auto-attack
 -- connects the moment a pillar's window opens, instead of drifting after one kill
+-- an encounter only starts when your feet are within Encounters.StartRange (30) of the
+-- stage's zone box, within 40 vertically, AND you're standing on the floor
+-- (EncounterController.stepStages). being "within 60 of the zone centre" isn't enough:
+-- you can stand at the stage sign forever and nothing spawns. so drop onto the zone
+-- centre and let the character land; retry every 3s
+local lastZoneHop = 0
+local function enterZone(root, cf)
+	local flat = Vector3.new(root.Position.X - cf.Position.X, 0, root.Position.Z - cf.Position.Z).Magnitude
+	if flat <= 8 or os.clock() - lastZoneHop < 3 then
+		return
+	end
+	lastZoneHop = os.clock()
+	pcall(function()
+		root.AssemblyLinearVelocity = Vector3.zero
+	end)
+	root.CFrame = CFrame.new(cf.Position + Vector3.new(0, 4, 0))
+end
+
 -- the Choir (and any boss with a "bloom" phase) raises a shield and spawns Shield
 -- Towers: Effects.Tower -> makeSimple(model, "Tower", hp) tags them VenomEnemy with
 -- Simple="Tower" and an HP attribute. the shield only breaks when EVERY tower is dead
@@ -1004,10 +1022,7 @@ local function stagesStep()
 	end
 	-- nothing loaded yet: get into the zone so StreamingEnabled streams its enemies in
 	if not target then
-		if (root.Position - cf.Position).Magnitude > 60 then
-			root.CFrame = cf + Vector3.new(0, 5, 0)
-			return
-		end
+		enterZone(root, cf)
 	end
 	if target then
 		moveToTarget(root, target, kind, boss)
@@ -1331,10 +1346,8 @@ local function claimFight(root)
 		end
 		return
 	end
-	-- nothing loaded: go into the zone so StreamingEnabled streams the enemies in
-	if (root.Position - cf.Position).Magnitude > 60 then
-		root.CFrame = cf + Vector3.new(0, 5, 0)
-	end
+	-- nothing spawned: stand inside the zone on the floor so the encounter starts
+	enterZone(root, cf)
 	stats.status = stageReady(fightStage) and ("claim: stage " .. fightStage .. " - waiting for enemies")
 		or ("claim: stage " .. fightStage .. " on replay cooldown")
 end
@@ -1782,7 +1795,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0522", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0523", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
