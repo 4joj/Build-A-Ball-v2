@@ -883,6 +883,26 @@ local function enterZone(root, cf)
 	safeTp(root, cf.Position)
 end
 
+-- a cleared stage only resets for replay once you LEAVE its zone (StartRange+10 = 40
+-- studs out, or more than 40 up) and then RestAfterClear (60s), or ReplayAfter (32s)
+-- once its win is claimed (EncounterController, stage replay step). waiting inside the
+-- zone means it never resets and nothing ever spawns. so while nothing spawns, pop 55
+-- studs straight up every 10s: that counts as leaving, and you drop right back in
+local lastLeaveHop = 0
+local function nudgeReplay(root, cf)
+	local flat = Vector3.new(root.Position.X - cf.Position.X, 0, root.Position.Z - cf.Position.Z).Magnitude
+	if flat > 30 or os.clock() - lastZoneHop < 4 or os.clock() - lastLeaveHop < 10 then
+		return false
+	end
+	lastLeaveHop = os.clock()
+	lastOwnTp = os.clock()
+	pcall(function()
+		root.AssemblyLinearVelocity = Vector3.zero
+	end)
+	root.CFrame = root.CFrame + Vector3.new(0, 55, 0)
+	return true
+end
+
 -- the Choir (and any boss with a "bloom" phase) raises a shield and spawns Shield
 -- Towers: Effects.Tower -> makeSimple(model, "Tower", hp) tags them VenomEnemy with
 -- Simple="Tower" and an HP attribute. the shield only breaks when EVERY tower is dead
@@ -1047,6 +1067,19 @@ local function stageCountedReady(n)
 	return type(a) == "string" and a:find("," .. n .. ",", 1, true) ~= nil
 end
 
+-- GateController.passable: stage n opens once stage n-1 is cleared this run (WinReady)
+-- or you've beaten it before (BestStage). unknown progress -> don't block
+local function stageUnlocked(n)
+	if n <= 1 or stageCountedReady(n - 1) then
+		return true
+	end
+	local best = dataGet("BestStage")
+	if type(best) ~= "number" then
+		return true
+	end
+	return best >= n - 1
+end
+
 local function rebuildStageList()
 	climbStage = math.max(1, CFG.StartStage)
 	curTarget = nil
@@ -1203,6 +1236,7 @@ local function stagesStep()
 	-- nothing loaded yet: get into the zone so StreamingEnabled streams its enemies in
 	if not target then
 		enterZone(root, cf)
+		nudgeReplay(root, cf)
 	end
 	if target then
 		moveToTarget(root, target, kind, boss)
@@ -1217,7 +1251,9 @@ local function stagesStep()
 		end
 		return
 	end
-	stats.status = "stage " .. tostring(curTarget) .. " - waiting for enemies"
+	stats.status = not stageUnlocked(curTarget) and ("stage " .. tostring(curTarget) .. " locked - clear " .. tostring(curTarget - 1) .. " first")
+		or (os.clock() - lastLeaveHop < 10 and ("stage " .. tostring(curTarget) .. " - stepping out so it resets")
+		or ("stage " .. tostring(curTarget) .. " - waiting for enemies"))
 end
 
 local lastRaid = 0
@@ -1543,6 +1579,11 @@ local function claimFightStage(root)
 			base = math.max(1, CFG.ManualStage)
 		end
 	end
+	-- chosen stage past your progress: fight the furthest stage you can open instead,
+	-- clearing it opens the next one, so it works its way up to the one you picked
+	while base > 1 and not stageUnlocked(base) do
+		base -= 1
+	end
 	if stageReady(base) then
 		return base
 	end
@@ -1578,10 +1619,19 @@ local function claimFight(root)
 		end
 		return
 	end
-	-- nothing spawned: stand inside the zone on the floor so the encounter starts
+	-- nothing spawned: stand inside the zone on the floor so the encounter starts, and
+	-- step out now and then so a cleared stage resets for replay
 	enterZone(root, cf)
-	stats.status = stageReady(fightStage) and ("claim: stage " .. fightStage .. " - waiting for enemies")
-		or ("claim: stage " .. fightStage .. " on replay cooldown")
+	nudgeReplay(root, cf)
+	local picked = CFG.ClaimStage ~= 0 and CFG.ClaimStage ~= fightStage and not stageUnlocked(CFG.ClaimStage)
+	if picked then
+		stats.status = "claim: " .. CFG.ClaimStage .. " locked - working up from stage " .. fightStage
+	elseif os.clock() - lastLeaveHop < 10 then
+		stats.status = "claim: stage " .. fightStage .. " - stepping out so it resets"
+	else
+		stats.status = stageReady(fightStage) and ("claim: stage " .. fightStage .. " - waiting for enemies")
+			or ("claim: stage " .. fightStage .. " on replay cooldown")
+	end
 end
 
 local function claimStep(force)
@@ -2062,7 +2112,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0527", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0528", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
