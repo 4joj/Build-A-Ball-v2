@@ -70,6 +70,8 @@ local CFG = {
 	ManualStage = 1,
 	StartStage = 1,
 	CollectWins = true,
+	AutoClaim = false,
+	ClaimStage = 0,
 	Use2x = false,
 	GiveUp = 90,
 	GodMode = false,
@@ -1243,6 +1245,69 @@ local function pickDepthsCard()
 end
 
 local lastDepthsTry, lastPick = 0, 0
+-- ===================== claim wins on a chosen stage =====================
+-- a stage's win sits in LocalPlayer.WinReady until you stand on its pad. this goes to
+-- the stage you pick (0 = every ready stage, lowest first), loads it in if it isn't
+-- streamed, and stands on the regular/2x pad per the Use 2x toggle until it's banked
+local claimTarget, claimSince, claimForce = nil, 0, false
+
+local function readyStagesSorted()
+	local list = {}
+	for n in pairs(winReadySet()) do
+		list[#list + 1] = n
+	end
+	table.sort(list)
+	return list
+end
+
+local function claimStep(force)
+	local root = hrp()
+	if not root then
+		return
+	end
+	if not claimTarget then
+		if CFG.ClaimStage == 0 then
+			claimTarget = readyStagesSorted()[1]
+		elseif stageCountedReady(CFG.ClaimStage) then
+			claimTarget = CFG.ClaimStage
+		end
+		if not claimTarget then
+			if force and uiNotify then
+				uiNotify(CFG.ClaimStage == 0 and "No wins ready to claim" or ("Stage " .. CFG.ClaimStage .. " has no win ready yet"))
+			end
+			return
+		end
+		claimSince = os.clock()
+	end
+	-- gone from WinReady = banked
+	if not stageCountedReady(claimTarget) then
+		stats.collected = (stats.collected or 0) + 1
+		if uiNotify then
+			uiNotify("Claimed stage " .. tostring(claimTarget) .. " win")
+		end
+		cooldownUntil[claimTarget] = os.clock() + replayAfter(claimTarget)
+		claimTarget = nil
+		return
+	end
+	if os.clock() - claimSince > 12 then
+		if uiNotify then
+			uiNotify("Couldn't claim stage " .. tostring(claimTarget) .. " - pad not found")
+		end
+		claimTarget = nil
+		return
+	end
+	if not standOnPad(claimTarget) then
+		-- pad not streamed in yet: go to the stage so it loads
+		local cf = stageCFrame(claimTarget)
+		if cf and (root.Position - cf.Position).Magnitude > 60 then
+			root.CFrame = cf + Vector3.new(0, 5, 0)
+		end
+		stats.status = "claim: loading stage " .. tostring(claimTarget)
+		return
+	end
+	stats.status = "claim: collecting stage " .. tostring(claimTarget)
+end
+
 local function depthsStep()
 	-- dying wipes a depths run, so god mode is forced on while this farms
 	setGameGod(true)
@@ -1332,6 +1397,12 @@ task.spawn(function()
 		end
 		if CFG.AutoEvolve then
 			evolveStep()
+		end
+		if (CFG.AutoClaim or claimForce) and not CFG.AutoStages then
+			claimStep(claimForce)
+			if not claimTarget then
+				claimForce = false
+			end
 		end
 		if CFG.AutoStages then
 			stagesStep()
@@ -1627,7 +1698,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0519", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0520", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
@@ -2118,6 +2189,37 @@ local function buildMenu()
 	end)
 	toggleRow(pages.farm, 12, "CollectWins", "Collect wins", "Step on each pad to bank the stage's win")
 	toggleRow(pages.farm, 13, "Use2x", "Use 2x Wins pad", "On: 2x pad (needs the pass). Off: regular pad")
+	stepper(pages.farm, 14, "Claim stage", function()
+		return CFG.ClaimStage == 0 and "All" or tostring(CFG.ClaimStage)
+	end, function()
+		return CFG.ClaimStage == 0 and "Every stage with a win ready" or "Only this stage's win"
+	end, function(d)
+		CFG.ClaimStage = math.clamp(CFG.ClaimStage + d, 0, 90)
+		claimTarget = nil
+	end)
+	toggleRow(pages.farm, 15, "AutoClaim", "Auto-claim wins", "Claim the chosen stage whenever it's ready (auto-stages off)", function(on)
+		if not on then
+			claimTarget = nil
+		end
+	end)
+	local claimCard = card(pages.farm, 16, 52)
+	label(claimCard, "Claim now", 12, Enum.Font.GothamBold, T.text, {
+		Position = UDim2.fromOffset(14, 10),
+		Size = UDim2.new(1, -120, 0, 16),
+	})
+	label(claimCard, "Go bank the chosen stage's win once", 10, Enum.Font.GothamMedium, T.sub, {
+		Position = UDim2.fromOffset(14, 28),
+		Size = UDim2.new(1, -120, 0, 14),
+	})
+	local claimBtn = smallButton(claimCard, "CLAIM", true, UDim2.fromOffset(84, 30), UDim2.new(1, -98, 0.5, -15))
+	table.insert(connections, claimBtn.Activated:Connect(function()
+		if CFG.AutoStages then
+			notify("Turn off auto-stages first - it already collects")
+			return
+		end
+		claimTarget = nil
+		claimForce = true
+	end))
 
 	-- PLAYER
 	toggleRow(pages.player, 1, "WalkSpeedOn", "Walk speed", "Override your run speed")
