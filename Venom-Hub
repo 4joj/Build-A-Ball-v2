@@ -1250,14 +1250,93 @@ local lastDepthsTry, lastPick = 0, 0
 -- the stage you pick (0 = every ready stage, lowest first), loads it in if it isn't
 -- streamed, and stands on the regular/2x pad per the Use 2x toggle until it's banked
 local claimTarget, claimSince, claimForce = nil, 0, false
+local claimFailUntil = {}
+local zoneCache = {}
 
 local function readyStagesSorted()
 	local list = {}
 	for n in pairs(winReadySet()) do
-		list[#list + 1] = n
+		if os.clock() >= (claimFailUntil[n] or 0) then
+			list[#list + 1] = n
+		end
 	end
 	table.sort(list)
 	return list
+end
+
+-- nearest stage zone to the player (zones cached; missing stages cached as false)
+local function nearestStageToMe(root)
+	local best, bd
+	for n = 1, 90 do
+		local cf = zoneCache[n]
+		if cf == nil then
+			cf = stageCFrame(n) or false
+			zoneCache[n] = cf
+		end
+		if cf then
+			local d = (cf.Position - root.Position).Magnitude
+			if not bd or d < bd then
+				best, bd = n, d
+			end
+		end
+	end
+	return best, bd
+end
+
+-- which stage to fight when nothing is ready to claim:
+-- chosen stage, or on "All" the stage you're standing in (Manual stage if you're in
+-- the lobby). if it's on replay cooldown, drop to the highest lower stage that isn't
+local function claimFightStage(root)
+	local base = CFG.ClaimStage
+	if base == 0 then
+		local n, d = nearestStageToMe(root)
+		if n and d and d < 200 then
+			base = n
+		else
+			base = math.max(1, CFG.ManualStage)
+		end
+	end
+	if stageReady(base) then
+		return base
+	end
+	for n = base - 1, 1, -1 do
+		if stageReady(n) then
+			return n
+		end
+	end
+	return base
+end
+
+local function claimFight(root)
+	setGameAutoAttack(true)
+	local fightStage = claimFightStage(root)
+	local cf = stageCFrame(fightStage)
+	if not cf then
+		stats.status = "claim: stage " .. tostring(fightStage) .. " has no map data"
+		return
+	end
+	local target, _, kind, count, boss = pickTarget(cf.Position, 260, root)
+	if not target then
+		target = nearestVenom(cf.Position, 260)
+		kind, count = "wait", 0
+	end
+	if target then
+		moveToTarget(root, target, kind, boss)
+		if kind == "tower" then
+			stats.status = "claim: stage " .. fightStage .. " - shield towers (" .. tostring(count) .. " left)"
+		elseif kind == "wait" then
+			stats.status = "claim: stage " .. fightStage .. " - holding for an opening"
+		else
+			stats.status = "claim: fighting stage " .. fightStage .. " (" .. tostring(count) .. ")"
+		end
+		return
+	end
+	-- nothing loaded: go into the zone so StreamingEnabled streams the enemies in
+	if (root.Position - cf.Position).Magnitude > 60 then
+		root.CFrame = cf + Vector3.new(0, 5, 0)
+	end
+	stats.status = stageReady(fightStage) and ("claim: stage " .. fightStage .. " - waiting for enemies")
+		or ("claim: stage " .. fightStage .. " on replay cooldown")
 end
 
 local function claimStep(force)
@@ -1268,45 +1347,16 @@ local function claimStep(force)
 	if not claimTarget then
 		if CFG.ClaimStage == 0 then
 			claimTarget = readyStagesSorted()[1]
-		elseif stageCountedReady(CFG.ClaimStage) then
+		elseif stageCountedReady(CFG.ClaimStage) and os.clock() >= (claimFailUntil[CFG.ClaimStage] or 0) then
 			claimTarget = CFG.ClaimStage
 		end
 		if not claimTarget then
 			if force and uiNotify then
 				uiNotify(CFG.ClaimStage == 0 and "No wins ready to claim" or ("Stage " .. CFG.ClaimStage .. " has no win ready yet"))
 			end
-			-- nothing to claim yet: with Auto-attack on, go earn it. fight the chosen stage
-			-- (or whatever's around you on "All") until it clears, then the next tick claims
+			-- nothing to claim yet: with Auto-attack on, go earn it
 			if not force and CFG.AutoAttack then
-				setGameAutoAttack(true)
-				local fightStage = CFG.ClaimStage ~= 0 and CFG.ClaimStage or nil
-				local cf = fightStage and stageCFrame(fightStage)
-				local center = cf and cf.Position or root.Position
-				local radius = cf and 260 or 120
-				local target, _, kind, count, boss = pickTarget(center, radius, root)
-				if not target and cf then
-					target = nearestVenom(center, radius)
-					kind, count = "wait", 0
-				end
-				if target then
-					moveToTarget(root, target, kind, boss)
-					local where = fightStage and ("stage " .. fightStage) or "here"
-					if kind == "tower" then
-						stats.status = "claim: " .. where .. " - shield towers (" .. tostring(count) .. " left)"
-					elseif kind == "wait" then
-						stats.status = "claim: " .. where .. " - holding for an opening"
-					else
-						stats.status = "claim: fighting " .. where .. " (" .. tostring(count) .. ")"
-					end
-				elseif cf then
-					if (root.Position - cf.Position).Magnitude > 60 then
-						root.CFrame = cf + Vector3.new(0, 5, 0)
-					end
-					stats.status = stageReady(fightStage) and ("claim: stage " .. fightStage .. " - waiting for enemies")
-						or ("claim: stage " .. fightStage .. " on replay cooldown")
-				else
-					stats.status = "claim: no enemies nearby"
-				end
+				claimFight(root)
 			end
 			return
 		end
@@ -1323,14 +1373,15 @@ local function claimStep(force)
 		return
 	end
 	if os.clock() - claimSince > 12 then
+		-- can't reach/identify this pad: park it for 45s so we go back to fighting
+		claimFailUntil[claimTarget] = os.clock() + 45
 		if uiNotify then
-			uiNotify("Couldn't claim stage " .. tostring(claimTarget) .. " - pad not found")
+			uiNotify("Couldn't claim stage " .. tostring(claimTarget) .. " - skipping it for now")
 		end
 		claimTarget = nil
 		return
 	end
 	if not standOnPad(claimTarget) then
-		-- pad not streamed in yet: go to the stage so it loads
 		local cf = stageCFrame(claimTarget)
 		if cf and (root.Position - cf.Position).Magnitude > 60 then
 			root.CFrame = cf + Vector3.new(0, 5, 0)
@@ -1731,7 +1782,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0521", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0522", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
