@@ -887,11 +887,11 @@ end
 -- studs out, or more than 40 up) and then RestAfterClear (60s), or ReplayAfter (32s)
 -- once its win is claimed (EncounterController, stage replay step). waiting inside the
 -- zone means it never resets and nothing ever spawns. so while nothing spawns, pop 55
--- studs straight up every 10s: that counts as leaving, and you drop right back in
+-- studs straight up (after 12s of nothing, at most every 20s): that counts as leaving, and you drop right back in
 local lastLeaveHop = 0
 local function nudgeReplay(root, cf)
 	local flat = Vector3.new(root.Position.X - cf.Position.X, 0, root.Position.Z - cf.Position.Z).Magnitude
-	if flat > 30 or os.clock() - lastZoneHop < 4 or os.clock() - lastLeaveHop < 10 then
+	if flat > 30 or os.clock() - lastZoneHop < 12 or os.clock() - lastLeaveHop < 20 then
 		return false
 	end
 	lastLeaveHop = os.clock()
@@ -909,10 +909,21 @@ end
 -- (Brain.StepBloom: #nodes == 0). the shielded boss is still "hittable" (shield is a
 -- brain flag, not an attribute), so plain nearest-target camps the boss for 0 damage.
 -- priority: towers > adds > boss (Heavy)
-local function pickTarget(center, radius, root)
+-- enemies get SetAttribute("Stage", index) when their encounter spawns them. stages sit
+-- close together, so without this a 260-stud search grabbed a NEIGHBOUR stage's mobs and
+-- the farm bounced between stages. stage = nil -> no filter (depths)
+local function ofStage(m, stage)
+	if not stage then
+		return true
+	end
+	local st = m:GetAttribute("Stage")
+	return type(st) ~= "number" or st == stage
+end
+
+local function pickTarget(center, radius, root, stage)
 	local towers, adds, bosses = {}, {}, {}
 	for _, m in ipairs(CollectionService:GetTagged(VENOM_ENEMY_TAG)) do
-		if enemyAlive(m) then
+		if enemyAlive(m) and ofStage(m, stage) then
 			local part = enemyPart(m)
 			if part and (part.Position - center).Magnitude <= radius then
 				local e = { model = m, part = part, pos = part.Position }
@@ -1001,10 +1012,10 @@ local function moveToTarget(root, t, kind, boss)
 	end
 end
 
-local function nearestVenom(center, radius)
+local function nearestVenom(center, radius, stage)
 	local best, bestD = nil, math.huge
 	for _, m in ipairs(CollectionService:GetTagged(VENOM_ENEMY_TAG)) do
-		if m:IsDescendantOf(Workspace) and not m:GetAttribute("Dead") then
+		if m:IsDescendantOf(Workspace) and not m:GetAttribute("Dead") and ofStage(m, stage) then
 			local part = enemyPart(m)
 			if part then
 				local d = (part.Position - center).Magnitude
@@ -1228,9 +1239,9 @@ local function stagesStep()
 	-- look for something to fight FIRST, in a wide radius. towers don't move and ring
 	-- the boss, which can sit well away from ZoneCFrame; the old "snap back if >60 from
 	-- the zone" check ran first and yanked you off every tower the next tick
-	local target, _, kind, count, boss = pickTarget(cf.Position, 260, root)
+	local target, _, kind, count, boss = pickTarget(cf.Position, 260, root, curTarget)
 	if not target then
-		target = nearestVenom(cf.Position, 260)
+		target = nearestVenom(cf.Position, 260, curTarget)
 		kind, count = "wait", 0
 	end
 	-- nothing loaded yet: get into the zone so StreamingEnabled streams its enemies in
@@ -1252,7 +1263,7 @@ local function stagesStep()
 		return
 	end
 	stats.status = not stageUnlocked(curTarget) and ("stage " .. tostring(curTarget) .. " locked - clear " .. tostring(curTarget - 1) .. " first")
-		or (os.clock() - lastLeaveHop < 10 and ("stage " .. tostring(curTarget) .. " - stepping out so it resets")
+		or (os.clock() - lastLeaveHop < 6 and ("stage " .. tostring(curTarget) .. " - stepping out so it resets")
 		or ("stage " .. tostring(curTarget) .. " - waiting for enemies"))
 end
 
@@ -1595,17 +1606,29 @@ local function claimFightStage(root)
 	return base
 end
 
+-- pick the claim-fight stage ONCE and stick to it. re-picking every tick ("nearest stage
+-- to me" on All changes the moment you're teleported) made it bounce between stages
+local claimLock, claimLockCfg = nil, nil
+local function claimLockedStage(root)
+	if claimLock and claimLockCfg == CFG.ClaimStage and stageReady(claimLock) and not stageCountedReady(claimLock) then
+		return claimLock
+	end
+	claimLock = claimFightStage(root)
+	claimLockCfg = CFG.ClaimStage
+	return claimLock
+end
+
 local function claimFight(root)
 	setGameAutoAttack(true)
-	local fightStage = claimFightStage(root)
+	local fightStage = claimLockedStage(root)
 	local cf = stageCFrame(fightStage)
 	if not cf then
 		stats.status = "claim: stage " .. tostring(fightStage) .. " has no map data"
 		return
 	end
-	local target, _, kind, count, boss = pickTarget(cf.Position, 260, root)
+	local target, _, kind, count, boss = pickTarget(cf.Position, 260, root, fightStage)
 	if not target then
-		target = nearestVenom(cf.Position, 260)
+		target = nearestVenom(cf.Position, 260, fightStage)
 		kind, count = "wait", 0
 	end
 	if target then
@@ -1626,7 +1649,7 @@ local function claimFight(root)
 	local picked = CFG.ClaimStage ~= 0 and CFG.ClaimStage ~= fightStage and not stageUnlocked(CFG.ClaimStage)
 	if picked then
 		stats.status = "claim: " .. CFG.ClaimStage .. " locked - working up from stage " .. fightStage
-	elseif os.clock() - lastLeaveHop < 10 then
+	elseif os.clock() - lastLeaveHop < 6 then
 		stats.status = "claim: stage " .. fightStage .. " - stepping out so it resets"
 	else
 		stats.status = stageReady(fightStage) and ("claim: stage " .. fightStage .. " - waiting for enemies")
@@ -2112,7 +2135,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0528", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0529", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
