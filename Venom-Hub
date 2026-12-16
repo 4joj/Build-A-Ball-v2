@@ -445,17 +445,128 @@ local function stageCFrame(n)
 	return nil
 end
 
-local function winPadFor(stage)
+-- every stage has a pad PAIR, each a Model "WinPad" (Pad + Base + labels). the 2x pad
+-- carries an "R$ 80" price label for the DoubleWins pass (seen in the place file on
+-- every second pad: 1/2, 6/12, 10/20, 15/30, 21/42 Wins) and the bigger payout.
+-- touching it without the pass just prompts the purchase, so never pick it unless
+-- the 2x toggle is on.
+local function padModelOf(part)
+	local m = part:FindFirstAncestorOfClass("Model")
+	if m and m.Name ~= "WinPad" then
+		local up = m:FindFirstAncestor("WinPad")
+		if up then
+			m = up
+		end
+	end
+	return m or part
+end
+
+local function padTexts(model)
+	local out = {}
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			out[#out + 1] = tostring(d.Text)
+		end
+	end
+	return out
+end
+
+local function padIsDouble(model)
+	if model:GetAttribute("Double") or model:GetAttribute("Pass") then
+		return true
+	end
+	for _, t in ipairs(padTexts(model)) do
+		local low = t:lower()
+		if t:find("R%$") or low:find("robux") or low:find("2x") or low:find("x2") then
+			return true
+		end
+	end
+	return false
+end
+
+local function padWins(model)
+	local best
+	for _, t in ipairs(padTexts(model)) do
+		local n = tonumber((t:gsub(",", "")):match("(%d+)%s*[Ww]ins?"))
+		if n and (not best or n > best) then
+			best = n
+		end
+	end
+	return best
+end
+
+local function winPadFor(stage, want2x)
+	if want2x == nil then
+		want2x = CFG.Use2x
+	end
+	local seen, cands = {}, {}
+	local function add(model, part)
+		if model and part and not seen[model] then
+			seen[model] = true
+			cands[#cands + 1] = { model = model, part = part }
+		end
+	end
 	for _, pad in ipairs(CollectionService:GetTagged("VenomWinPad")) do
-		if pad:GetAttribute("Stage") == stage then
-			if pad:IsA("BasePart") then
-				return pad
-			end
-			local p = pad:FindFirstChildWhichIsA("BasePart", true)
-			if p then
-				return p
+		local part = pad:IsA("BasePart") and pad or pad:FindFirstChildWhichIsA("BasePart", true)
+		local st = pad:GetAttribute("Stage")
+		if st == nil and pad.Parent then
+			st = pad.Parent:GetAttribute("Stage")
+		end
+		if part and st == stage then
+			local model = padModelOf(part)
+			add(model, part)
+			-- pull in the twin even if only one of the pair carries the tag/Stage
+			local holder = model.Parent
+			if holder then
+				for _, sib in ipairs(holder:GetChildren()) do
+					if sib:IsA("Model") and sib.Name == "WinPad" and sib ~= model then
+						local sp = sib:FindFirstChild("Pad")
+						if not (sp and sp:IsA("BasePart")) then
+							sp = sib:FindFirstChildWhichIsA("BasePart", true)
+						end
+						if sp and (sp.Position - part.Position).Magnitude < 60 then
+							add(sib, sp)
+						end
+					end
+				end
 			end
 		end
+	end
+	if #cands == 0 then
+		return nil
+	end
+	local anyPriced = false
+	for _, c in ipairs(cands) do
+		c.double = padIsDouble(c.model)
+		c.wins = padWins(c.model) or 0
+		if c.double then
+			anyPriced = true
+		end
+	end
+	-- no price tag found on either: fall back to payout, the bigger one is the 2x pad
+	if not anyPriced and #cands >= 2 then
+		local hi = 0
+		for _, c in ipairs(cands) do
+			hi = math.max(hi, c.wins)
+		end
+		local lo = hi
+		for _, c in ipairs(cands) do
+			lo = math.min(lo, c.wins)
+		end
+		if hi > lo then
+			for _, c in ipairs(cands) do
+				c.double = (c.wins == hi)
+			end
+		end
+	end
+	for _, c in ipairs(cands) do
+		if c.double == want2x then
+			return c.part
+		end
+	end
+	-- the wanted kind isn't there. with 2x off we never fall back onto a 2x pad
+	if want2x then
+		return cands[1].part
 	end
 	return nil
 end
@@ -660,57 +771,8 @@ local function winReadySet()
 	return set
 end
 
--- each cleared stage shows TWO pads with the same Stage attribute: a 2x pad (higher
--- "N Wins" label, needs the DoubleWins pass) and a regular pad (lower). read the label
--- numbers to tell them apart
-local function padWinValue(pad)
-	local best
-	local holders = { pad }
-	if pad.Parent then
-		holders[#holders + 1] = pad.Parent
-	end
-	for _, holder in ipairs(holders) do
-		for _, d in ipairs(holder:GetDescendants()) do
-			if d:IsA("TextLabel") or d:IsA("TextButton") then
-				local n = tostring(d.Text):gsub(",", ""):match("(%d+)%s*[Ww]ins?")
-				if n then
-					local num = tonumber(n)
-					if num and (not best or num > best) then
-						best = num
-					end
-				end
-			end
-		end
-	end
-	return best
-end
-
 local function winPadForMode(stage, want2x)
-	local pads = {}
-	for _, pad in ipairs(CollectionService:GetTagged("VenomWinPad")) do
-		local part = pad:IsA("BasePart") and pad or pad:FindFirstChildWhichIsA("BasePart", true)
-		local st = pad:GetAttribute("Stage")
-		if st == nil and pad.Parent then
-			st = pad.Parent:GetAttribute("Stage")
-		end
-		if part and st == stage then
-			pads[#pads + 1] = { part = part, val = padWinValue(pad) or 0 }
-		end
-	end
-	if #pads == 0 then
-		return nil
-	end
-	if #pads == 1 then
-		return pads[1].part
-	end
-	table.sort(pads, function(a, b)
-		return a.val > b.val
-	end)
-	-- pads[1] = highest payout = 2x pad; last = regular
-	if want2x then
-		return pads[1].part
-	end
-	return pads[#pads].part
+	return winPadFor(stage, want2x)
 end
 
 -- stand on a stage's win pad slowly to collect its win. the pad ignores the touch if
