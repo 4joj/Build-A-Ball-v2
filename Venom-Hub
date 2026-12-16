@@ -512,6 +512,52 @@ local function padWins(model)
 	return best
 end
 
+-- pad kind by colour: every stage you've shown has the 2x pad cyan and the regular
+-- pad yellow (stage 15: 330 cyan / 165 yellow, stage 25: 10K cyan / 5.1K yellow)
+local function padColorKind(part)
+	local c = part.Color
+	if c.R > 0.6 and c.G > 0.55 and c.B < 0.45 then
+		return "regular"
+	end
+	if c.B > 0.55 and c.B >= c.R then
+		return "double"
+	end
+	return nil
+end
+
+-- win labels may be BillboardGuis adorned to the pad but parented elsewhere (PlayerGui)
+local function adornedWins(model)
+	local best
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	if not pg then
+		return nil
+	end
+	for _, g in ipairs(pg:GetDescendants()) do
+		if g:IsA("BillboardGui") or g:IsA("SurfaceGui") then
+			local ad = g.Adornee
+			if ad and (ad == model or ad:IsDescendantOf(model)) then
+				for _, d in ipairs(g:GetDescendants()) do
+					if d:IsA("TextLabel") or d:IsA("TextButton") then
+						local n = parseWins(tostring(d.Text))
+						if n and (not best or n > best) then
+							best = n
+						end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function padSurface(model, fallback)
+	local p = model:FindFirstChild("Pad")
+	if p and p:IsA("BasePart") then
+		return p
+	end
+	return fallback
+end
+
 local function winPadFor(stage, want2x)
 	if want2x == nil then
 		want2x = CFG.Use2x
@@ -520,9 +566,10 @@ local function winPadFor(stage, want2x)
 	local function add(model, part)
 		if model and part and not seen[model] then
 			seen[model] = true
-			cands[#cands + 1] = { model = model, part = part }
+			cands[#cands + 1] = { model = model, part = padSurface(model, part) }
 		end
 	end
+	local anchors = {}
 	for _, pad in ipairs(CollectionService:GetTagged("VenomWinPad")) do
 		local part = pad:IsA("BasePart") and pad or pad:FindFirstChildWhichIsA("BasePart", true)
 		local st = pad:GetAttribute("Stage")
@@ -530,20 +577,21 @@ local function winPadFor(stage, want2x)
 			st = pad.Parent:GetAttribute("Stage")
 		end
 		if part and st == stage then
-			local model = padModelOf(part)
-			add(model, part)
-			-- pull in the twin even if only one of the pair carries the tag/Stage
-			local holder = model.Parent
-			if holder then
-				for _, sib in ipairs(holder:GetChildren()) do
-					if sib:IsA("Model") and sib.Name == "WinPad" and sib ~= model then
-						local sp = sib:FindFirstChild("Pad")
-						if not (sp and sp:IsA("BasePart")) then
-							sp = sib:FindFirstChildWhichIsA("BasePart", true)
-						end
-						if sp and (sp.Position - part.Position).Magnitude < 60 then
-							add(sib, sp)
-						end
+			add(padModelOf(part), part)
+			anchors[#anchors + 1] = part.Position
+		end
+	end
+	-- pull in the twin pad even if it isn't tagged / has no Stage attribute
+	for _, pos in ipairs(anchors) do
+		local ok, near = pcall(function()
+			return workspace:GetPartBoundsInRadius(pos, 45)
+		end)
+		if ok and near then
+			for _, bp in ipairs(near) do
+				if bp.Name == "Pad" then
+					local m = bp:FindFirstAncestorOfClass("Model")
+					if m and m.Name == "WinPad" then
+						add(m, bp)
 					end
 				end
 			end
@@ -552,34 +600,36 @@ local function winPadFor(stage, want2x)
 	if #cands == 0 then
 		return nil
 	end
-	local anyPriced = false
+	-- 1) price label = 2x pad
+	local decided = false
 	for _, c in ipairs(cands) do
-		c.double = padIsDouble(c.model)
-		c.wins = padWins(c.model) or 0
+		c.double = padIsDouble(c.model) or nil
 		if c.double then
-			anyPriced = true
+			decided = true
 		end
 	end
-	-- no price tag found on either: fall back to payout, the bigger one is the 2x pad
-	if not anyPriced and #cands >= 2 then
-		local hi = 0
+	-- 2) colour: cyan = 2x, yellow = regular
+	if not decided then
 		for _, c in ipairs(cands) do
-			hi = math.max(hi, c.wins)
+			local k = padColorKind(c.part)
+			if k then
+				c.double = (k == "double")
+				decided = true
+			end
 		end
-		local lo = hi
+	end
+	-- 3) payout labels (inside the model or adorned from PlayerGui): bigger = 2x
+	if not decided and #cands >= 2 then
+		local hi, lo = -1, math.huge
 		for _, c in ipairs(cands) do
+			c.wins = padWins(c.model) or adornedWins(c.model) or 0
+			hi = math.max(hi, c.wins)
 			lo = math.min(lo, c.wins)
 		end
 		if hi > lo then
 			for _, c in ipairs(cands) do
 				c.double = (c.wins == hi)
 			end
-		end
-	end
-	-- still can't tell a pair apart: don't guess, a wrong guess steps on the 2x pad
-	local decided = false
-	for _, c in ipairs(cands) do
-		if c.double then
 			decided = true
 		end
 	end
@@ -587,11 +637,10 @@ local function winPadFor(stage, want2x)
 		return nil
 	end
 	for _, c in ipairs(cands) do
-		if c.double == want2x then
+		if c.double ~= nil and c.double == want2x then
 			return c.part
 		end
 	end
-	-- the wanted kind isn't there. with 2x off we never fall back onto a 2x pad
 	if want2x then
 		return cands[1].part
 	end
@@ -1556,7 +1605,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0518", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
