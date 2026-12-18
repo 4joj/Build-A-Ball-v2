@@ -1879,6 +1879,26 @@ local function claimStep(force)
 	stats.status = "claim: collecting stage " .. tostring(claimTarget)
 end
 
+-- the Depths run only starts if the server sees you standing inside a DepthsEnter-tagged
+-- gate part with your DepthsMode set; firing Enter from the hub does nothing
+local function nearestDepthsGate(root)
+	local best, bestD, inside = nil, math.huge, false
+	for _, v in ipairs(CollectionService:GetTagged("DepthsEnter")) do
+		if v:IsA("BasePart") then
+			local d = (v.Position - root.Position).Magnitude
+			if d < bestD then
+				bestD, best = d, v
+			end
+		end
+	end
+	if best then
+		local lp = best.CFrame:PointToObjectSpace(root.Position)
+		local h = best.Size / 2 + Vector3.new(2, 4, 2)
+		inside = math.abs(lp.X) <= h.X and math.abs(lp.Y) <= h.Y and math.abs(lp.Z) <= h.Z
+	end
+	return best, inside
+end
+
 local function depthsStep()
 	-- dying wipes a depths run, so god mode is forced on while this farms
 	setGameGod(true)
@@ -1888,18 +1908,30 @@ local function depthsStep()
 		return
 	end
 	if not inDepths() then
-		if os.clock() - lastDepthsTry > 6 then
-			lastDepthsTry = os.clock()
-			local mode = CFG.DepthsChristmas and "Christmas" or "Infinite"
-			pcall(function()
-				LocalPlayer:SetAttribute("DepthsMode", mode)
-			end)
-			fireEvent("Depths", "Mode", mode)
-			-- the mode rides as the THIRD arg of Enter (u229 = mode or "Infinite"); sending
-			-- nil here made the server always start an Infinite run, never the Christmas one
-			fireEvent("Depths", "Enter", nil, mode)
-			stats.status = "depths: entering (" .. mode .. ")"
+		local mode = CFG.DepthsChristmas and "Christmas" or "Infinite"
+		local gate, inside = nearestDepthsGate(root)
+		if not gate then
+			stats.status = "depths: entry gate not loaded - move near the Depths portal"
+			return
 		end
+		-- stand inside the gate first, and set the mode so winter shows
+		if not inside then
+			pcall(function()
+				root.AssemblyLinearVelocity = Vector3.zero
+			end)
+			root.CFrame = CFrame.new(gate.Position + Vector3.new(0, 3, 0))
+			fireEvent("Depths", "Mode", mode)
+			stats.status = "depths: at the gate (" .. mode .. ")"
+			return
+		end
+		-- inside the gate: set mode, then Enter with the mode as its 3rd arg (u229). nil
+		-- there always started Infinite; being away from the gate got the Enter ignored
+		if os.clock() - lastDepthsTry > 3 then
+			lastDepthsTry = os.clock()
+			fireEvent("Depths", "Mode", mode)
+			fireEvent("Depths", "Enter", nil, mode)
+		end
+		stats.status = "depths: entering (" .. mode .. ")"
 		return
 	end
 	setGameAutoAttack(true)
@@ -2327,7 +2359,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0535", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0536", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
