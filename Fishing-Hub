@@ -1,4 +1,4 @@
--- Fishing Hub  ·  Private Property Fishing  ·  by 1xjo  ·  b0001
+-- Fishing Hub  ·  Private Property Fishing  ·  by 1xjo  ·  b0002
 -- Eulen-style GUI. All remotes/attributes taken from the game's own client
 -- (Shared.Net, FishingController, Fight, Dock, PondPanel), nothing invented.
 
@@ -342,16 +342,16 @@ local uiNotify
 local function buildMenu()
 	local THEMES = {
 		eulen = {
-			bg = Color3.fromRGB(13, 14, 18),
-			side = Color3.fromRGB(17, 18, 24),
-			surface = Color3.fromRGB(22, 24, 31),
-			surface2 = Color3.fromRGB(30, 33, 42),
-			line = Color3.fromRGB(40, 44, 55),
-			text = Color3.fromRGB(230, 236, 245),
-			sub = Color3.fromRGB(120, 128, 142),
-			accent = Color3.fromRGB(55, 224, 200),
-			accent2 = Color3.fromRGB(40, 190, 170),
-			track = Color3.fromRGB(44, 48, 60),
+			bg = Color3.fromRGB(10, 11, 15),
+			side = Color3.fromRGB(14, 15, 21),
+			surface = Color3.fromRGB(20, 22, 29),
+			surface2 = Color3.fromRGB(28, 31, 40),
+			line = Color3.fromRGB(34, 38, 49),
+			text = Color3.fromRGB(233, 238, 246),
+			sub = Color3.fromRGB(112, 120, 134),
+			accent = Color3.fromRGB(43, 224, 196),
+			accent2 = Color3.fromRGB(31, 181, 160),
+			track = Color3.fromRGB(38, 42, 54),
 		},
 		midnight = {
 			bg = Color3.fromRGB(12, 13, 20),
@@ -429,18 +429,34 @@ local function buildMenu()
 	topFill.ZIndex = 1
 	topFill.Parent = topBar
 
-	local accentBar = Instance.new("Frame")
-	accentBar.Size = UDim2.fromOffset(4, 24)
-	accentBar.Position = UDim2.fromOffset(14, 11)
-	accentBar.BackgroundColor3 = T.accent
-	accentBar.BorderSizePixel = 0
-	accentBar.ZIndex = 3
-	accentBar.Parent = topBar
-	corner(accentBar, 2)
+	local logo = Instance.new("Frame")
+	logo.Size = UDim2.fromOffset(24, 24)
+	logo.Position = UDim2.fromOffset(14, 11)
+	logo.BackgroundColor3 = T.accent
+	logo.BorderSizePixel = 0
+	logo.ZIndex = 3
+	logo.Parent = topBar
+	corner(logo, 7)
+	local logoInner = Instance.new("Frame")
+	logoInner.Size = UDim2.fromOffset(9, 9)
+	logoInner.Position = UDim2.fromOffset(4, 4)
+	logoInner.BackgroundColor3 = T.bg
+	logoInner.BorderSizePixel = 0
+	logoInner.ZIndex = 4
+	logoInner.Parent = logo
+	corner(logoInner, 3)
+	local logoDot = Instance.new("Frame")
+	logoDot.Size = UDim2.fromOffset(6, 6)
+	logoDot.Position = UDim2.fromOffset(13, 13)
+	logoDot.BackgroundColor3 = T.bg
+	logoDot.BorderSizePixel = 0
+	logoDot.ZIndex = 4
+	logoDot.Parent = logo
+	corner(logoDot, 3)
 
 	local title = Instance.new("TextLabel")
 	title.BackgroundTransparency = 1
-	title.Position = UDim2.fromOffset(28, 7)
+	title.Position = UDim2.fromOffset(48, 7)
 	title.Size = UDim2.new(1, -140, 0, 18)
 	title.Font = Enum.Font.GothamBold
 	title.TextSize = 14
@@ -451,7 +467,7 @@ local function buildMenu()
 	title.Parent = topBar
 	local sub = Instance.new("TextLabel")
 	sub.BackgroundTransparency = 1
-	sub.Position = UDim2.fromOffset(28, 25)
+	sub.Position = UDim2.fromOffset(48, 25)
 	sub.Size = UDim2.new(1, -140, 0, 14)
 	sub.Font = Enum.Font.GothamMedium
 	sub.TextSize = 11
@@ -496,7 +512,18 @@ local function buildMenu()
 	pad(sidebar, 10, 10, 12, 10)
 	local sideList = Instance.new("UIListLayout")
 	sideList.Padding = UDim.new(0, 6)
+	sideList.SortOrder = Enum.SortOrder.LayoutOrder
 	sideList.Parent = sidebar
+	local sideCap = Instance.new("TextLabel")
+	sideCap.Size = UDim2.new(1, 0, 0, 16)
+	sideCap.LayoutOrder = 0
+	sideCap.BackgroundTransparency = 1
+	sideCap.Font = Enum.Font.GothamBold
+	sideCap.TextSize = 10
+	sideCap.TextColor3 = T.sub
+	sideCap.TextXAlignment = Enum.TextXAlignment.Left
+	sideCap.Text = "MENU"
+	sideCap.Parent = sidebar
 
 	-- content
 	local content = Instance.new("Frame")
