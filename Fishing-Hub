@@ -1,0 +1,969 @@
+-- Fishing Hub  ·  Private Property Fishing  ·  by 1xjo  ·  b0001
+-- Eulen-style GUI. All remotes/attributes taken from the game's own client
+-- (Shared.Net, FishingController, Fight, Dock, PondPanel), nothing invented.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CollectionService = game:GetService("CollectionService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+if _G.__FishingHub then
+	pcall(function()
+		_G.__FishingHub.destroy()
+	end)
+end
+
+local running = true
+local connections = {}
+
+-- ============================ net ============================
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
+local ActionRemote = Remotes and Remotes:FindFirstChild("Action")
+local RequestRemote = Remotes and Remotes:FindFirstChild("Request")
+
+local function action(name, payload)
+	if ActionRemote and ActionRemote:IsA("RemoteEvent") then
+		pcall(function()
+			ActionRemote:FireServer(name, payload)
+		end)
+		return true
+	end
+	return false
+end
+
+local function request(name, payload)
+	if RequestRemote and RequestRemote:IsA("RemoteFunction") then
+		local ok, res = pcall(function()
+			return RequestRemote:InvokeServer(name, payload)
+		end)
+		return ok, res
+	end
+	return false
+end
+
+local function attr(key)
+	return LocalPlayer:GetAttribute(key)
+end
+
+local function char()
+	return LocalPlayer.Character
+end
+
+local function hrp()
+	local c = char()
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function hum()
+	local c = char()
+	return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+-- the player fishes from their own PlotBase-tagged pad (PlotIndex attribute)
+local function findMyPlot()
+	local idx = attr("PlotIndex")
+	if idx == nil then
+		return nil
+	end
+	for _, v in ipairs(CollectionService:GetTagged("PlotBase")) do
+		if v:IsA("BasePart") and v:GetAttribute("PlotIndex") == idx then
+			return v
+		end
+		local m = v:FindFirstAncestorWhichIsA("Model")
+		if m and m:GetAttribute("PlotIndex") == idx then
+			return v:IsA("BasePart") and v or m:FindFirstChildWhichIsA("BasePart", true)
+		end
+	end
+	return nil
+end
+
+-- ============================ config ============================
+local CFG = {
+	AutoFish = false,
+	AutoReel = false,
+	AutoDismiss = true,
+	CastPower = 0.5,
+	ReelDelay = 0.05,
+
+	AutoSell = false,
+	SellUnder = 0,
+	KeepFishing = false,
+
+	WalkSpeedOn = false,
+	WalkSpeed = 24,
+	JumpOn = false,
+	JumpPower = 70,
+	InfJump = false,
+	Noclip = false,
+	Fly = false,
+	FlySpeed = 60,
+
+	Theme = "eulen",
+	HideKey = Enum.KeyCode.RightControl,
+}
+
+local CONFIG_FILE = "FishingHub_config.json"
+local function hasFS()
+	return typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
+end
+
+local function saveConfig()
+	if not hasFS() then
+		return
+	end
+	local out = {}
+	for k, v in pairs(CFG) do
+		if typeof(v) == "EnumItem" then
+			out[k] = v.Name
+		else
+			out[k] = v
+		end
+	end
+	pcall(function()
+		writefile(CONFIG_FILE, game:GetService("HttpService"):JSONEncode(out))
+	end)
+end
+
+local function loadConfig()
+	if not hasFS() or not isfile(CONFIG_FILE) then
+		return
+	end
+	pcall(function()
+		local data = game:GetService("HttpService"):JSONDecode(readfile(CONFIG_FILE))
+		for k, v in pairs(data) do
+			if k == "HideKey" and type(v) == "string" and Enum.KeyCode[v] then
+				CFG.HideKey = Enum.KeyCode[v]
+			elseif CFG[k] ~= nil and typeof(CFG[k]) ~= "EnumItem" then
+				CFG[k] = v
+			end
+		end
+	end)
+end
+loadConfig()
+
+local stats = { status = "idle", caught = 0 }
+
+-- ============================ fishing ============================
+local castAt, reelN = 0, 0
+local FIGHT_STATES = { Calm = true, Alert = true, Chase = true }
+
+-- reel: fire ReelPress at the game's send cap (~20/s) during a fight
+task.spawn(function()
+	local n = 0
+	while running do
+		task.wait(math.max(0.03, CFG.ReelDelay))
+		if (CFG.AutoFish or CFG.AutoReel) and attr("HeldFish") == nil then
+			local s = attr("FishState")
+			if FIGHT_STATES[s] then
+				n += 1
+				reelN = n
+				action("ReelPress", { device = "mouse", n = n, w = n, combo = 1 })
+			else
+				n = 0
+			end
+		end
+	end
+end)
+
+-- main loop: cast, release, dismiss, re-mount
+task.spawn(function()
+	while running do
+		task.wait(0.1)
+		if CFG.AutoFish then
+			local s = attr("FishState")
+			if s == "Idle" then
+				action("CastBegin")
+				castAt = os.clock()
+				local plot = findMyPlot()
+				if plot then
+					stats.status = "casting"
+				else
+					stats.status = "stand on your dock to fish"
+				end
+			elseif s == "Meter" then
+				if os.clock() - castAt >= CFG.CastPower then
+					action("CastRelease", { t = os.clock() - castAt })
+					stats.status = "cast out"
+				end
+			elseif FIGHT_STATES[s] then
+				stats.status = "reeling (" .. tostring(s) .. ")"
+			elseif s == "Writeup" then
+				if CFG.AutoDismiss then
+					action("Skip", { what = "reveal" })
+					action("RevealDismiss", { why = "auto" })
+					stats.caught = (stats.caught or 0) + 1
+					stats.status = "caught " .. tostring(stats.caught)
+				end
+			elseif s == "Flight" then
+				stats.status = "line in the air"
+			elseif s == "Booted" then
+				local plot = findMyPlot()
+				if plot then
+					local root = hrp()
+					if root then
+						root.CFrame = CFrame.new(plot.Position + Vector3.new(0, 4, 0))
+					end
+				end
+				stats.status = "re-mounting dock"
+			end
+		end
+	end
+end)
+
+-- ============================ sell ============================
+local function setAutoSell(on)
+	request("SetAutoSell", { where = "pond_panel", on = on and true or false, under = CFG.SellUnder })
+end
+
+local function sellNow()
+	request("SellBucket", { placement = "pond_panel" })
+end
+
+local function setKeepFishing(on)
+	request("SetKeepFishing", { on = on and true or false, where = "hud" })
+end
+
+-- ============================ player mods ============================
+local noclipConn
+local function setNoclip(on)
+	if on and not noclipConn then
+		noclipConn = RunService.Stepped:Connect(function()
+			local c = char()
+			if c and CFG.Noclip then
+				for _, p in ipairs(c:GetDescendants()) do
+					if p:IsA("BasePart") and p.CanCollide then
+						p.CanCollide = false
+					end
+				end
+			end
+		end)
+	elseif not on and noclipConn then
+		noclipConn:Disconnect()
+		noclipConn = nil
+	end
+end
+
+local flyBV, flyBG, flying
+local function startFly()
+	local root = hrp()
+	if not root or flying then
+		return
+	end
+	flying = true
+	flyBV = Instance.new("BodyVelocity")
+	flyBV.MaxForce = Vector3.new(1, 1, 1) * 9e9
+	flyBV.Velocity = Vector3.zero
+	flyBV.Parent = root
+	flyBG = Instance.new("BodyGyro")
+	flyBG.MaxTorque = Vector3.new(1, 1, 1) * 9e9
+	flyBG.P = 9e4
+	flyBG.CFrame = root.CFrame
+	flyBG.Parent = root
+end
+local function stopFly()
+	flying = false
+	if flyBV then
+		flyBV:Destroy()
+		flyBV = nil
+	end
+	if flyBG then
+		flyBG:Destroy()
+		flyBG = nil
+	end
+end
+local function flyStep()
+	if not CFG.Fly then
+		if flying then
+			stopFly()
+		end
+		return
+	end
+	local root = hrp()
+	local cam = Workspace.CurrentCamera
+	if not root or not cam then
+		return
+	end
+	if not flying then
+		startFly()
+	end
+	if not flyBV then
+		return
+	end
+	local dir = Vector3.zero
+	local function k(c)
+		return UserInputService:IsKeyDown(c)
+	end
+	if k(Enum.KeyCode.W) then dir += cam.CFrame.LookVector end
+	if k(Enum.KeyCode.S) then dir -= cam.CFrame.LookVector end
+	if k(Enum.KeyCode.A) then dir -= cam.CFrame.RightVector end
+	if k(Enum.KeyCode.D) then dir += cam.CFrame.RightVector end
+	if k(Enum.KeyCode.Space) then dir += Vector3.new(0, 1, 0) end
+	if k(Enum.KeyCode.LeftShift) then dir -= Vector3.new(0, 1, 0) end
+	flyBV.Velocity = (dir.Magnitude > 0 and dir.Unit or Vector3.zero) * CFG.FlySpeed
+	flyBG.CFrame = cam.CFrame
+end
+
+RunService.Heartbeat:Connect(function()
+	if not running then
+		return
+	end
+	local h = hum()
+	if h then
+		if CFG.WalkSpeedOn then
+			h.WalkSpeed = CFG.WalkSpeed
+		end
+		if CFG.JumpOn then
+			h.UseJumpPower = true
+			h.JumpPower = CFG.JumpPower
+		end
+	end
+	if CFG.Noclip then
+		setNoclip(true)
+	end
+	flyStep()
+end)
+
+table.insert(connections, UserInputService.JumpRequest:Connect(function()
+	if CFG.InfJump then
+		local h = hum()
+		if h then
+			h:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end
+end))
+
+-- ============================ GUI (eulen style) ============================
+local uiNotify
+
+local function buildMenu()
+	local THEMES = {
+		eulen = {
+			bg = Color3.fromRGB(13, 14, 18),
+			side = Color3.fromRGB(17, 18, 24),
+			surface = Color3.fromRGB(22, 24, 31),
+			surface2 = Color3.fromRGB(30, 33, 42),
+			line = Color3.fromRGB(40, 44, 55),
+			text = Color3.fromRGB(230, 236, 245),
+			sub = Color3.fromRGB(120, 128, 142),
+			accent = Color3.fromRGB(55, 224, 200),
+			accent2 = Color3.fromRGB(40, 190, 170),
+			track = Color3.fromRGB(44, 48, 60),
+		},
+		midnight = {
+			bg = Color3.fromRGB(12, 13, 20),
+			side = Color3.fromRGB(16, 18, 28),
+			surface = Color3.fromRGB(22, 25, 38),
+			surface2 = Color3.fromRGB(32, 36, 54),
+			line = Color3.fromRGB(44, 50, 74),
+			text = Color3.fromRGB(232, 236, 248),
+			sub = Color3.fromRGB(122, 130, 158),
+			accent = Color3.fromRGB(120, 110, 255),
+			accent2 = Color3.fromRGB(90, 80, 220),
+			track = Color3.fromRGB(46, 52, 78),
+		},
+	}
+	local T = THEMES[CFG.Theme] or THEMES.eulen
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "FishingHub"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.IgnoreGuiInset = true
+	local okParent = pcall(function()
+		gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+	end)
+	if not okParent then
+		gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	end
+
+	local function corner(parent, r)
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, r or 6)
+		c.Parent = parent
+		return c
+	end
+	local function stroke(parent, col, th)
+		local s = Instance.new("UIStroke")
+		s.Color = col or T.line
+		s.Thickness = th or 1
+		s.LineJoinMode = Enum.LineJoinMode.Round
+		s.Parent = parent
+		return s
+	end
+	local function pad(parent, l, r, t, b)
+		local p = Instance.new("UIPadding")
+		p.PaddingLeft = UDim.new(0, l or 0)
+		p.PaddingRight = UDim.new(0, r or 0)
+		p.PaddingTop = UDim.new(0, t or 0)
+		p.PaddingBottom = UDim.new(0, b or 0)
+		p.Parent = parent
+		return p
+	end
+
+	local win = Instance.new("Frame")
+	win.Size = UDim2.fromOffset(540, 380)
+	win.Position = UDim2.new(0.5, -270, 0.5, -190)
+	win.BackgroundColor3 = T.bg
+	win.BorderSizePixel = 0
+	win.Parent = gui
+	corner(win, 8)
+	stroke(win, T.accent, 1)
+
+	-- top bar
+	local topBar = Instance.new("Frame")
+	topBar.Size = UDim2.new(1, 0, 0, 46)
+	topBar.BackgroundColor3 = T.side
+	topBar.BorderSizePixel = 0
+	topBar.ZIndex = 2
+	topBar.Parent = win
+	corner(topBar, 8)
+	local topFill = Instance.new("Frame")
+	topFill.Size = UDim2.new(1, 0, 0, 20)
+	topFill.Position = UDim2.new(0, 0, 1, -20)
+	topFill.BackgroundColor3 = T.side
+	topFill.BorderSizePixel = 0
+	topFill.ZIndex = 1
+	topFill.Parent = topBar
+
+	local accentBar = Instance.new("Frame")
+	accentBar.Size = UDim2.fromOffset(4, 24)
+	accentBar.Position = UDim2.fromOffset(14, 11)
+	accentBar.BackgroundColor3 = T.accent
+	accentBar.BorderSizePixel = 0
+	accentBar.ZIndex = 3
+	accentBar.Parent = topBar
+	corner(accentBar, 2)
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Position = UDim2.fromOffset(28, 7)
+	title.Size = UDim2.new(1, -140, 0, 18)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 14
+	title.TextColor3 = T.text
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Text = "FISHING HUB"
+	title.ZIndex = 3
+	title.Parent = topBar
+	local sub = Instance.new("TextLabel")
+	sub.BackgroundTransparency = 1
+	sub.Position = UDim2.fromOffset(28, 25)
+	sub.Size = UDim2.new(1, -140, 0, 14)
+	sub.Font = Enum.Font.GothamMedium
+	sub.TextSize = 11
+	sub.TextColor3 = T.sub
+	sub.TextXAlignment = Enum.TextXAlignment.Left
+	sub.Text = "Private Property Fishing  ·  by 1xjo  ·  b0001"
+	sub.ZIndex = 3
+	sub.Parent = topBar
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.fromOffset(26, 26)
+	closeBtn.Position = UDim2.new(1, -34, 0, 10)
+	closeBtn.BackgroundColor3 = T.surface2
+	closeBtn.Text = "✕"
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 13
+	closeBtn.TextColor3 = T.sub
+	closeBtn.ZIndex = 3
+	closeBtn.AutoButtonColor = true
+	closeBtn.Parent = topBar
+	corner(closeBtn, 6)
+	local minBtn = Instance.new("TextButton")
+	minBtn.Size = UDim2.fromOffset(26, 26)
+	minBtn.Position = UDim2.new(1, -66, 0, 10)
+	minBtn.BackgroundColor3 = T.surface2
+	minBtn.Text = "—"
+	minBtn.Font = Enum.Font.GothamBold
+	minBtn.TextSize = 13
+	minBtn.TextColor3 = T.sub
+	minBtn.ZIndex = 3
+	minBtn.AutoButtonColor = true
+	minBtn.Parent = topBar
+	corner(minBtn, 6)
+
+	-- sidebar
+	local sidebar = Instance.new("Frame")
+	sidebar.Size = UDim2.new(0, 132, 1, -46)
+	sidebar.Position = UDim2.fromOffset(0, 46)
+	sidebar.BackgroundColor3 = T.side
+	sidebar.BorderSizePixel = 0
+	sidebar.Parent = win
+	pad(sidebar, 10, 10, 12, 10)
+	local sideList = Instance.new("UIListLayout")
+	sideList.Padding = UDim.new(0, 6)
+	sideList.Parent = sidebar
+
+	-- content
+	local content = Instance.new("Frame")
+	content.Size = UDim2.new(1, -132, 1, -46)
+	content.Position = UDim2.fromOffset(132, 46)
+	content.BackgroundTransparency = 1
+	content.Parent = win
+
+	local footer = Instance.new("TextLabel")
+	footer.Size = UDim2.new(1, -24, 0, 22)
+	footer.Position = UDim2.new(0, 132 + 14, 1, -26)
+	footer.BackgroundTransparency = 1
+	footer.Font = Enum.Font.GothamMedium
+	footer.TextSize = 11
+	footer.TextColor3 = T.sub
+	footer.TextXAlignment = Enum.TextXAlignment.Left
+	footer.Text = "● idle"
+	footer.Parent = win
+
+	local pages = {}
+	local tabButtons = {}
+
+	local function makePage()
+		local p = Instance.new("ScrollingFrame")
+		p.Size = UDim2.new(1, 0, 1, -30)
+		p.Position = UDim2.fromOffset(0, 4)
+		p.BackgroundTransparency = 1
+		p.BorderSizePixel = 0
+		p.ScrollBarThickness = 3
+		p.ScrollBarImageColor3 = T.accent
+		p.CanvasSize = UDim2.new()
+		p.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		p.Visible = false
+		p.Parent = content
+		pad(p, 14, 12, 10, 10)
+		local list = Instance.new("UIListLayout")
+		list.Padding = UDim.new(0, 8)
+		list.SortOrder = Enum.SortOrder.LayoutOrder
+		list.Parent = p
+		return p
+	end
+
+	local current
+	local function selectTab(key)
+		for k, pg in pairs(pages) do
+			pg.Visible = (k == key)
+		end
+		for k, btn in pairs(tabButtons) do
+			local on = (k == key)
+			btn.BackgroundColor3 = on and T.surface2 or T.side
+			btn.TextColor3 = on and T.accent or T.sub
+			local bar = btn:FindFirstChild("bar")
+			if bar then
+				bar.Visible = on
+			end
+		end
+		current = key
+	end
+
+	local TAB_ORDER = { "fishing", "sell", "player", "teleport", "config" }
+	local TAB_LABEL = {
+		fishing = "FISHING",
+		sell = "SELL",
+		player = "PLAYER",
+		teleport = "TELEPORT",
+		config = "CONFIG",
+	}
+	for i, key in ipairs(TAB_ORDER) do
+		pages[key] = makePage()
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, 0, 0, 30)
+		btn.LayoutOrder = i
+		btn.BackgroundColor3 = T.side
+		btn.AutoButtonColor = false
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = 12
+		btn.TextColor3 = T.sub
+		btn.Text = TAB_LABEL[key]
+		btn.TextXAlignment = Enum.TextXAlignment.Left
+		btn.Parent = sidebar
+		corner(btn, 6)
+		pad(btn, 14, 6, 0, 0)
+		local bar = Instance.new("Frame")
+		bar.Name = "bar"
+		bar.Size = UDim2.fromOffset(3, 16)
+		bar.Position = UDim2.fromOffset(3, 7)
+		bar.BackgroundColor3 = T.accent
+		bar.BorderSizePixel = 0
+		bar.Visible = false
+		bar.Parent = btn
+		corner(bar, 2)
+		tabButtons[key] = btn
+		btn.Activated:Connect(function()
+			selectTab(key)
+		end)
+	end
+
+	-- row helpers
+	local function row(page, order, h)
+		local f = Instance.new("Frame")
+		f.Size = UDim2.new(1, 0, 0, h or 40)
+		f.LayoutOrder = order
+		f.BackgroundColor3 = T.surface
+		f.BorderSizePixel = 0
+		f.Parent = page
+		corner(f, 6)
+		stroke(f, T.line, 1)
+		return f
+	end
+
+	local function rowText(f, titleTxt, descTxt)
+		local tl = Instance.new("TextLabel")
+		tl.BackgroundTransparency = 1
+		tl.Position = UDim2.fromOffset(12, 6)
+		tl.Size = UDim2.new(1, -74, 0, 16)
+		tl.Font = Enum.Font.GothamBold
+		tl.TextSize = 13
+		tl.TextColor3 = T.text
+		tl.TextXAlignment = Enum.TextXAlignment.Left
+		tl.Text = titleTxt
+		tl.Parent = f
+		if descTxt then
+			local dl = Instance.new("TextLabel")
+			dl.BackgroundTransparency = 1
+			dl.Position = UDim2.fromOffset(12, 22)
+			dl.Size = UDim2.new(1, -74, 0, 13)
+			dl.Font = Enum.Font.GothamMedium
+			dl.TextSize = 11
+			dl.TextColor3 = T.sub
+			dl.TextXAlignment = Enum.TextXAlignment.Left
+			dl.Text = descTxt
+			dl.Parent = f
+		end
+	end
+
+	local function toggle(page, order, key, titleTxt, descTxt, onChange)
+		local f = row(page, order, 40)
+		rowText(f, titleTxt, descTxt)
+		local sw = Instance.new("TextButton")
+		sw.Size = UDim2.fromOffset(42, 22)
+		sw.Position = UDim2.new(1, -54, 0.5, -11)
+		sw.BackgroundColor3 = CFG[key] and T.accent or T.track
+		sw.Text = ""
+		sw.AutoButtonColor = false
+		sw.Parent = f
+		corner(sw, 11)
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(16, 16)
+		knob.Position = CFG[key] and UDim2.new(1, -19, 0.5, -8) or UDim2.fromOffset(3, 3)
+		knob.BackgroundColor3 = Color3.fromRGB(245, 248, 252)
+		knob.BorderSizePixel = 0
+		knob.Parent = sw
+		corner(knob, 8)
+		local function render()
+			sw.BackgroundColor3 = CFG[key] and T.accent or T.track
+			knob.Position = CFG[key] and UDim2.new(1, -19, 0.5, -8) or UDim2.fromOffset(3, 3)
+		end
+		sw.Activated:Connect(function()
+			CFG[key] = not CFG[key]
+			render()
+			if onChange then
+				onChange(CFG[key])
+			end
+			saveConfig()
+		end)
+		return render
+	end
+
+	local function slider(page, order, key, titleTxt, min, max, step, suffix)
+		local f = row(page, order, 48)
+		rowText(f, titleTxt, nil)
+		local val = Instance.new("TextLabel")
+		val.BackgroundTransparency = 1
+		val.Position = UDim2.new(1, -72, 0, 6)
+		val.Size = UDim2.fromOffset(60, 16)
+		val.Font = Enum.Font.GothamBold
+		val.TextSize = 12
+		val.TextColor3 = T.accent
+		val.TextXAlignment = Enum.TextXAlignment.Right
+		val.Text = tostring(CFG[key]) .. (suffix or "")
+		val.Parent = f
+		local track = Instance.new("Frame")
+		track.Size = UDim2.new(1, -24, 0, 6)
+		track.Position = UDim2.new(0, 12, 1, -14)
+		track.BackgroundColor3 = T.track
+		track.BorderSizePixel = 0
+		track.Parent = f
+		corner(track, 3)
+		local fill = Instance.new("Frame")
+		fill.BackgroundColor3 = T.accent
+		fill.BorderSizePixel = 0
+		fill.Parent = track
+		corner(fill, 3)
+		local function render()
+			local a = (CFG[key] - min) / (max - min)
+			a = math.clamp(a, 0, 1)
+			fill.Size = UDim2.new(a, 0, 1, 0)
+			local shown = CFG[key]
+			if step >= 1 then
+				shown = math.floor(shown + 0.5)
+			else
+				shown = math.floor(shown * 100 + 0.5) / 100
+			end
+			val.Text = tostring(shown) .. (suffix or "")
+		end
+		render()
+		local dragging = false
+		local function setFrom(x)
+			local a = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+			local raw = min + a * (max - min)
+			raw = math.floor(raw / step + 0.5) * step
+			CFG[key] = math.clamp(raw, min, max)
+			render()
+		end
+		track.InputBegan:Connect(function(io)
+			if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				setFrom(io.Position.X)
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(io)
+			if dragging and (io.UserInputType == Enum.UserInputType.MouseMovement or io.UserInputType == Enum.UserInputType.Touch) then
+				setFrom(io.Position.X)
+			end
+		end)
+		UserInputService.InputEnded:Connect(function(io)
+			if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
+				if dragging then
+					dragging = false
+					saveConfig()
+				end
+			end
+		end)
+	end
+
+	local function button(page, order, titleTxt, descTxt, label, onClick)
+		local f = row(page, order, 40)
+		rowText(f, titleTxt, descTxt)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(74, 26)
+		b.Position = UDim2.new(1, -86, 0.5, -13)
+		b.BackgroundColor3 = T.accent
+		b.Text = label
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = Color3.fromRGB(10, 14, 16)
+		b.AutoButtonColor = true
+		b.Parent = f
+		corner(b, 6)
+		b.Activated:Connect(onClick)
+	end
+
+	-- ===== FISHING tab =====
+	toggle(pages.fishing, 1, "AutoFish", "Auto fish", "Cast, reel and dismiss on loop", nil)
+	toggle(pages.fishing, 2, "AutoReel", "Auto reel only", "Just win the fight, you cast", nil)
+	toggle(pages.fishing, 3, "AutoDismiss", "Auto dismiss catches", "Skip the catch card", nil)
+	slider(pages.fishing, 4, "CastPower", "Cast power", 0.1, 1.5, 0.05, "s")
+	slider(pages.fishing, 5, "ReelDelay", "Reel delay", 0.03, 0.3, 0.01, "s")
+
+	-- ===== SELL tab =====
+	toggle(pages.sell, 1, "AutoSell", "Auto sell", "Game's auto-sell on catch", function(on)
+		setAutoSell(on)
+	end)
+	slider(pages.sell, 2, "SellUnder", "Auto-sell under", 0, 100000, 100, "")
+	toggle(pages.sell, 3, "KeepFishing", "Keep fishing", "Re-cast after selling", function(on)
+		setKeepFishing(on)
+	end)
+	button(pages.sell, 4, "Sell now", "Empty your bucket", "SELL", function()
+		sellNow()
+		if uiNotify then
+			uiNotify("Sold bucket")
+		end
+	end)
+
+	-- ===== PLAYER tab =====
+	toggle(pages.player, 1, "WalkSpeedOn", "Walk speed", "Override your walk speed", nil)
+	slider(pages.player, 2, "WalkSpeed", "Speed", 16, 120, 1, "")
+	toggle(pages.player, 3, "JumpOn", "Jump power", "Override jump power", nil)
+	slider(pages.player, 4, "JumpPower", "Power", 50, 300, 1, "")
+	toggle(pages.player, 5, "InfJump", "Infinite jump", "Jump in mid-air", nil)
+	toggle(pages.player, 6, "Noclip", "Noclip", "Walk through parts", function(on)
+		if not on then
+			setNoclip(false)
+		end
+	end)
+	toggle(pages.player, 7, "Fly", "Fly", "WASD + Space/Shift", nil)
+	slider(pages.player, 8, "FlySpeed", "Fly speed", 20, 200, 5, "")
+
+	-- ===== TELEPORT tab =====
+	button(pages.teleport, 1, "My dock", "Stand on your fishing pad", "GO", function()
+		local plot = findMyPlot()
+		local root = hrp()
+		if plot and root then
+			root.CFrame = CFrame.new(plot.Position + Vector3.new(0, 4, 0))
+		elseif uiNotify then
+			uiNotify("No plot found - pick a plot first")
+		end
+	end)
+	local tpLabel = Instance.new("TextLabel")
+	tpLabel.Size = UDim2.new(1, 0, 0, 56)
+	tpLabel.LayoutOrder = 2
+	tpLabel.BackgroundTransparency = 1
+	tpLabel.Font = Enum.Font.GothamMedium
+	tpLabel.TextSize = 11
+	tpLabel.TextColor3 = T.sub
+	tpLabel.TextWrapped = true
+	tpLabel.TextYAlignment = Enum.TextYAlignment.Top
+	tpLabel.TextXAlignment = Enum.TextXAlignment.Left
+	tpLabel.Text = "You fish from your own plot. If auto-fish says \"stand on your dock\", hit GO to snap onto your pad, then turn auto-fish on."
+	tpLabel.Parent = pages.teleport
+
+	-- ===== CONFIG tab =====
+	button(pages.config, 1, "Theme", "Eulen / Midnight", "SWAP", function()
+		CFG.Theme = CFG.Theme == "eulen" and "midnight" or "eulen"
+		saveConfig()
+		if uiNotify then
+			uiNotify("Theme: " .. CFG.Theme .. " - reopen to apply")
+		end
+	end)
+	button(pages.config, 2, "Save config", "Write settings to file", "SAVE", function()
+		saveConfig()
+		if uiNotify then
+			uiNotify(hasFS() and "Config saved" or "No file access in this executor")
+		end
+	end)
+	local cfgLabel = Instance.new("TextLabel")
+	cfgLabel.Size = UDim2.new(1, 0, 0, 40)
+	cfgLabel.LayoutOrder = 3
+	cfgLabel.BackgroundTransparency = 1
+	cfgLabel.Font = Enum.Font.GothamMedium
+	cfgLabel.TextSize = 11
+	cfgLabel.TextColor3 = T.sub
+	cfgLabel.TextWrapped = true
+	cfgLabel.TextYAlignment = Enum.TextYAlignment.Top
+	cfgLabel.TextXAlignment = Enum.TextXAlignment.Left
+	cfgLabel.Text = "Hide / show the menu with Right Ctrl. Settings auto-save when you change them."
+	cfgLabel.Parent = pages.config
+
+	selectTab("fishing")
+
+	-- toast
+	local toast = Instance.new("TextLabel")
+	toast.Size = UDim2.fromOffset(240, 30)
+	toast.Position = UDim2.new(0.5, -120, 0, 8)
+	toast.BackgroundColor3 = T.surface2
+	toast.BackgroundTransparency = 0.05
+	toast.Font = Enum.Font.GothamBold
+	toast.TextSize = 12
+	toast.TextColor3 = T.text
+	toast.Text = ""
+	toast.Visible = false
+	toast.Parent = gui
+	corner(toast, 6)
+	stroke(toast, T.accent, 1)
+	local toastId = 0
+	uiNotify = function(msg)
+		toast.Text = msg
+		toast.Visible = true
+		toastId += 1
+		local mine = toastId
+		task.delay(2.2, function()
+			if toastId == mine then
+				toast.Visible = false
+			end
+		end)
+	end
+
+	-- footer status
+	task.spawn(function()
+		while running and gui.Parent do
+			task.wait(0.2)
+			local cash = attr("Cash")
+			local bag = attr("BagCount")
+			local extra = ""
+			if cash then
+				extra = extra .. "  ·  $" .. tostring(cash)
+			end
+			if bag then
+				extra = extra .. "  ·  bag " .. tostring(bag)
+			end
+			footer.Text = "● " .. tostring(stats.status) .. extra
+		end
+	end)
+
+	-- drag
+	local dragging, dragStart, startPos = false, nil, nil
+	topBar.InputBegan:Connect(function(io)
+		if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = io.Position
+			startPos = win.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(io)
+		if dragging and (io.UserInputType == Enum.UserInputType.MouseMovement or io.UserInputType == Enum.UserInputType.Touch) then
+			local d = io.Position - dragStart
+			win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(io)
+		if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+
+	-- minimize / reopen
+	local reopen = Instance.new("TextButton")
+	reopen.Size = UDim2.fromOffset(120, 34)
+	reopen.Position = UDim2.new(0, 16, 0, 16)
+	reopen.BackgroundColor3 = T.side
+	reopen.Text = "🎣 FISHING HUB"
+	reopen.Font = Enum.Font.GothamBold
+	reopen.TextSize = 12
+	reopen.TextColor3 = T.accent
+	reopen.Visible = false
+	reopen.Parent = gui
+	corner(reopen, 8)
+	stroke(reopen, T.accent, 1)
+
+	minBtn.Activated:Connect(function()
+		win.Visible = false
+		reopen.Visible = true
+	end)
+	reopen.Activated:Connect(function()
+		win.Visible = true
+		reopen.Visible = false
+	end)
+	closeBtn.Activated:Connect(function()
+		win.Visible = false
+		reopen.Visible = true
+	end)
+
+	table.insert(connections, UserInputService.InputBegan:Connect(function(io, gpe)
+		if gpe then
+			return
+		end
+		if io.KeyCode == CFG.HideKey then
+			win.Visible = not win.Visible
+			if win.Visible then
+				reopen.Visible = false
+			end
+		end
+	end))
+
+	return gui
+end
+
+local theGui = buildMenu()
+
+-- ============================ teardown ============================
+_G.__FishingHub = {
+	destroy = function()
+		running = false
+		for _, c in ipairs(connections) do
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		setNoclip(false)
+		stopFly()
+		if theGui then
+			theGui:Destroy()
+		end
+	end,
+	CFG = CFG,
+}
+
+if uiNotify then
+	uiNotify("Fishing Hub loaded")
+end
