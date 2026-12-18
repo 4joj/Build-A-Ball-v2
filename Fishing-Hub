@@ -1,4 +1,4 @@
--- Fishing Hub  ·  Private Property Fishing  ·  by 1xjo  ·  b0002
+-- Fishing Hub  ·  Private Property Fishing  ·  by 1xjo  ·  b0003
 -- Eulen-style GUI. All remotes/attributes taken from the game's own client
 -- (Shared.Net, FishingController, Fight, Dock, PondPanel), nothing invented.
 
@@ -337,636 +337,695 @@ table.insert(connections, UserInputService.JumpRequest:Connect(function()
 end))
 
 -- ============================ GUI (eulen style) ============================
-local uiNotify
+-- Palette taken from the Eulen "ROB RUN" menu rin sent: near-black panels,
+-- bright blue accent, checkbox toggles, icon sidebar, two-column sections.
+local T = {
+	bg     = Color3.fromRGB(14, 14, 17),
+	bar    = Color3.fromRGB(11, 11, 14),
+	side   = Color3.fromRGB(16, 16, 20),
+	surf   = Color3.fromRGB(22, 23, 28),
+	surf2  = Color3.fromRGB(28, 29, 35),
+	line   = Color3.fromRGB(33, 35, 42),
+	text   = Color3.fromRGB(232, 234, 239),
+	sub    = Color3.fromRGB(140, 146, 158),
+	dim    = Color3.fromRGB(92, 98, 110),
+	accent = Color3.fromRGB(59, 130, 246),
+	track  = Color3.fromRGB(35, 37, 44),
+}
+if CFG.Theme == "turquoise" then
+	T.accent = Color3.fromRGB(43, 224, 196)
+end
+
+local function corner(o, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 6)
+	c.Parent = o
+	return c
+end
+
+local function stroke(o, col, th)
+	local s = Instance.new("UIStroke")
+	s.Color = col
+	s.Thickness = th or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = o
+	return s
+end
+
+local function padAll(o, l, t, r, b)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, l)
+	p.PaddingTop = UDim.new(0, t or l)
+	p.PaddingRight = UDim.new(0, r or l)
+	p.PaddingBottom = UDim.new(0, b or t or l)
+	p.Parent = o
+	return p
+end
 
 local function buildMenu()
-	local THEMES = {
-		eulen = {
-			bg = Color3.fromRGB(10, 11, 15),
-			side = Color3.fromRGB(14, 15, 21),
-			surface = Color3.fromRGB(20, 22, 29),
-			surface2 = Color3.fromRGB(28, 31, 40),
-			line = Color3.fromRGB(34, 38, 49),
-			text = Color3.fromRGB(233, 238, 246),
-			sub = Color3.fromRGB(112, 120, 134),
-			accent = Color3.fromRGB(43, 224, 196),
-			accent2 = Color3.fromRGB(31, 181, 160),
-			track = Color3.fromRGB(38, 42, 54),
-		},
-		midnight = {
-			bg = Color3.fromRGB(12, 13, 20),
-			side = Color3.fromRGB(16, 18, 28),
-			surface = Color3.fromRGB(22, 25, 38),
-			surface2 = Color3.fromRGB(32, 36, 54),
-			line = Color3.fromRGB(44, 50, 74),
-			text = Color3.fromRGB(232, 236, 248),
-			sub = Color3.fromRGB(122, 130, 158),
-			accent = Color3.fromRGB(120, 110, 255),
-			accent2 = Color3.fromRGB(90, 80, 220),
-			track = Color3.fromRGB(46, 52, 78),
-		},
-	}
-	local T = THEMES[CFG.Theme] or THEMES.eulen
-
 	local gui = Instance.new("ScreenGui")
-	gui.Name = "FishingHub"
+	gui.Name = "FishingHub_" .. tostring(math.random(1000, 9999))
 	gui.ResetOnSpawn = false
 	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 9999
 	gui.IgnoreGuiInset = true
-	local okParent = pcall(function()
-		gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+	pcall(function()
+		gui.Parent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
 	end)
-	if not okParent then
+	if not gui.Parent then
 		gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 	end
 
-	local function corner(parent, r)
-		local c = Instance.new("UICorner")
-		c.CornerRadius = UDim.new(0, r or 6)
-		c.Parent = parent
-		return c
-	end
-	local function stroke(parent, col, th)
-		local s = Instance.new("UIStroke")
-		s.Color = col or T.line
-		s.Thickness = th or 1
-		s.LineJoinMode = Enum.LineJoinMode.Round
-		s.Parent = parent
-		return s
-	end
-	local function pad(parent, l, r, t, b)
-		local p = Instance.new("UIPadding")
-		p.PaddingLeft = UDim.new(0, l or 0)
-		p.PaddingRight = UDim.new(0, r or 0)
-		p.PaddingTop = UDim.new(0, t or 0)
-		p.PaddingBottom = UDim.new(0, b or 0)
-		p.Parent = parent
-		return p
-	end
-
+	-- window ------------------------------------------------------------
 	local win = Instance.new("Frame")
-	win.Size = UDim2.fromOffset(540, 380)
-	win.Position = UDim2.new(0.5, -270, 0.5, -190)
+	win.Size = UDim2.fromOffset(640, 470)
+	win.Position = UDim2.fromScale(0.5, 0.5)
+	win.AnchorPoint = Vector2.new(0.5, 0.5)
 	win.BackgroundColor3 = T.bg
 	win.BorderSizePixel = 0
 	win.Parent = gui
 	corner(win, 8)
 	stroke(win, T.accent, 1)
 
-	-- top bar
-	local topBar = Instance.new("Frame")
-	topBar.Size = UDim2.new(1, 0, 0, 46)
-	topBar.BackgroundColor3 = T.side
-	topBar.BorderSizePixel = 0
-	topBar.ZIndex = 2
-	topBar.Parent = win
-	corner(topBar, 8)
-	local topFill = Instance.new("Frame")
-	topFill.Size = UDim2.new(1, 0, 0, 20)
-	topFill.Position = UDim2.new(0, 0, 1, -20)
-	topFill.BackgroundColor3 = T.side
-	topFill.BorderSizePixel = 0
-	topFill.ZIndex = 1
-	topFill.Parent = topBar
+	-- title bar ---------------------------------------------------------
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(1, 0, 0, 38)
+	bar.BackgroundColor3 = T.bar
+	bar.BorderSizePixel = 0
+	bar.Parent = win
+	corner(bar, 8)
+	local barFlat = Instance.new("Frame")
+	barFlat.Size = UDim2.new(1, 0, 0, 10)
+	barFlat.Position = UDim2.new(0, 0, 1, -10)
+	barFlat.BackgroundColor3 = T.bar
+	barFlat.BorderSizePixel = 0
+	barFlat.Parent = bar
 
+	-- logo mark (rounded blue square + two dark inner squares)
 	local logo = Instance.new("Frame")
-	logo.Size = UDim2.fromOffset(24, 24)
-	logo.Position = UDim2.fromOffset(14, 11)
+	logo.Size = UDim2.fromOffset(22, 22)
+	logo.Position = UDim2.fromOffset(12, 8)
 	logo.BackgroundColor3 = T.accent
 	logo.BorderSizePixel = 0
-	logo.ZIndex = 3
-	logo.Parent = topBar
-	corner(logo, 7)
-	local logoInner = Instance.new("Frame")
-	logoInner.Size = UDim2.fromOffset(9, 9)
-	logoInner.Position = UDim2.fromOffset(4, 4)
-	logoInner.BackgroundColor3 = T.bg
-	logoInner.BorderSizePixel = 0
-	logoInner.ZIndex = 4
-	logoInner.Parent = logo
-	corner(logoInner, 3)
-	local logoDot = Instance.new("Frame")
-	logoDot.Size = UDim2.fromOffset(6, 6)
-	logoDot.Position = UDim2.fromOffset(13, 13)
-	logoDot.BackgroundColor3 = T.bg
-	logoDot.BorderSizePixel = 0
-	logoDot.ZIndex = 4
-	logoDot.Parent = logo
-	corner(logoDot, 3)
+	logo.Parent = bar
+	corner(logo, 6)
+	local li1 = Instance.new("Frame")
+	li1.Size = UDim2.fromOffset(8, 8)
+	li1.Position = UDim2.fromOffset(4, 4)
+	li1.BackgroundColor3 = T.bar
+	li1.BorderSizePixel = 0
+	li1.Parent = logo
+	corner(li1, 2)
+	local li2 = Instance.new("Frame")
+	li2.Size = UDim2.fromOffset(5, 5)
+	li2.Position = UDim2.fromOffset(12, 12)
+	li2.BackgroundColor3 = T.bar
+	li2.BorderSizePixel = 0
+	li2.Parent = logo
+	corner(li2, 2)
 
-	local title = Instance.new("TextLabel")
-	title.BackgroundTransparency = 1
-	title.Position = UDim2.fromOffset(48, 7)
-	title.Size = UDim2.new(1, -140, 0, 18)
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 14
-	title.TextColor3 = T.text
-	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Text = "FISHING HUB"
-	title.ZIndex = 3
-	title.Parent = topBar
-	local sub = Instance.new("TextLabel")
-	sub.BackgroundTransparency = 1
-	sub.Position = UDim2.fromOffset(48, 25)
-	sub.Size = UDim2.new(1, -140, 0, 14)
-	sub.Font = Enum.Font.GothamMedium
-	sub.TextSize = 11
-	sub.TextColor3 = T.sub
-	sub.TextXAlignment = Enum.TextXAlignment.Left
-	sub.Text = "Private Property Fishing  ·  by 1xjo  ·  b0001"
-	sub.ZIndex = 3
-	sub.Parent = topBar
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Position = UDim2.fromOffset(44, 5)
+	titleLbl.Size = UDim2.fromOffset(360, 16)
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13
+	titleLbl.TextColor3 = T.text
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Text = "Fishing Hub"
+	titleLbl.Parent = bar
+	local subLbl = Instance.new("TextLabel")
+	subLbl.BackgroundTransparency = 1
+	subLbl.Position = UDim2.fromOffset(44, 20)
+	subLbl.Size = UDim2.fromOffset(360, 13)
+	subLbl.Font = Enum.Font.Gotham
+	subLbl.TextSize = 11
+	subLbl.TextColor3 = T.sub
+	subLbl.TextXAlignment = Enum.TextXAlignment.Left
+	subLbl.Text = "Private Property Fishing  ·  by 1xjo  ·  b0003"
+	subLbl.Parent = bar
 
-	local closeBtn = Instance.new("TextButton")
-	closeBtn.Size = UDim2.fromOffset(26, 26)
-	closeBtn.Position = UDim2.new(1, -34, 0, 10)
-	closeBtn.BackgroundColor3 = T.surface2
-	closeBtn.Text = "✕"
-	closeBtn.Font = Enum.Font.GothamBold
-	closeBtn.TextSize = 13
-	closeBtn.TextColor3 = T.sub
-	closeBtn.ZIndex = 3
-	closeBtn.AutoButtonColor = true
-	closeBtn.Parent = topBar
-	corner(closeBtn, 6)
-	local minBtn = Instance.new("TextButton")
-	minBtn.Size = UDim2.fromOffset(26, 26)
-	minBtn.Position = UDim2.new(1, -66, 0, 10)
-	minBtn.BackgroundColor3 = T.surface2
-	minBtn.Text = "—"
-	minBtn.Font = Enum.Font.GothamBold
-	minBtn.TextSize = 13
-	minBtn.TextColor3 = T.sub
-	minBtn.ZIndex = 3
-	minBtn.AutoButtonColor = true
-	minBtn.Parent = topBar
-	corner(minBtn, 6)
+	local function barBtn(x, glyph)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(26, 26)
+		b.Position = UDim2.new(1, x, 0, 6)
+		b.BackgroundColor3 = T.surf2
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 14
+		b.TextColor3 = T.sub
+		b.Text = glyph
+		b.Parent = bar
+		corner(b, 6)
+		return b
+	end
+	local closeBtn = barBtn(-32, "X")
+	local minBtn = barBtn(-62, "-")
 
-	-- sidebar
-	local sidebar = Instance.new("Frame")
-	sidebar.Size = UDim2.new(0, 132, 1, -46)
-	sidebar.Position = UDim2.fromOffset(0, 46)
-	sidebar.BackgroundColor3 = T.side
-	sidebar.BorderSizePixel = 0
-	sidebar.Parent = win
-	pad(sidebar, 10, 10, 12, 10)
-	local sideList = Instance.new("UIListLayout")
-	sideList.Padding = UDim.new(0, 6)
-	sideList.SortOrder = Enum.SortOrder.LayoutOrder
-	sideList.Parent = sidebar
+	-- body: sidebar + content -----------------------------------------
+	local body = Instance.new("Frame")
+	body.Size = UDim2.new(1, 0, 1, -38)
+	body.Position = UDim2.fromOffset(0, 38)
+	body.BackgroundTransparency = 1
+	body.Parent = win
+
+	local side = Instance.new("Frame")
+	side.Size = UDim2.new(0, 120, 1, 0)
+	side.BackgroundColor3 = T.side
+	side.BorderSizePixel = 0
+	side.Parent = body
+
 	local sideCap = Instance.new("TextLabel")
-	sideCap.Size = UDim2.new(1, 0, 0, 16)
-	sideCap.LayoutOrder = 0
 	sideCap.BackgroundTransparency = 1
+	sideCap.Position = UDim2.fromOffset(16, 12)
+	sideCap.Size = UDim2.fromOffset(90, 12)
 	sideCap.Font = Enum.Font.GothamBold
 	sideCap.TextSize = 10
-	sideCap.TextColor3 = T.sub
+	sideCap.TextColor3 = T.dim
 	sideCap.TextXAlignment = Enum.TextXAlignment.Left
 	sideCap.Text = "MENU"
-	sideCap.Parent = sidebar
+	sideCap.Parent = side
 
-	-- content
+	local tabHolder = Instance.new("Frame")
+	tabHolder.Position = UDim2.fromOffset(8, 32)
+	tabHolder.Size = UDim2.new(1, -16, 1, -40)
+	tabHolder.BackgroundTransparency = 1
+	tabHolder.Parent = side
+	local tabLay = Instance.new("UIListLayout")
+	tabLay.Padding = UDim.new(0, 4)
+	tabLay.Parent = tabHolder
+
 	local content = Instance.new("Frame")
-	content.Size = UDim2.new(1, -132, 1, -46)
-	content.Position = UDim2.fromOffset(132, 46)
-	content.BackgroundTransparency = 1
-	content.Parent = win
+	content.Position = UDim2.fromOffset(120, 0)
+	content.Size = UDim2.new(1, -120, 1, 0)
+	content.BackgroundColor3 = T.bg
+	content.BorderSizePixel = 0
+	content.Parent = body
 
-	local footer = Instance.new("TextLabel")
-	footer.Size = UDim2.new(1, -24, 0, 22)
-	footer.Position = UDim2.new(0, 132 + 14, 1, -26)
-	footer.BackgroundTransparency = 1
-	footer.Font = Enum.Font.GothamMedium
-	footer.TextSize = 11
-	footer.TextColor3 = T.sub
-	footer.TextXAlignment = Enum.TextXAlignment.Left
-	footer.Text = "● idle"
-	footer.Parent = win
+	-- footer ------------------------------------------------------------
+	local footer = Instance.new("Frame")
+	footer.Size = UDim2.new(1, 0, 0, 26)
+	footer.Position = UDim2.new(0, 0, 1, -26)
+	footer.BackgroundColor3 = T.bar
+	footer.BorderSizePixel = 0
+	footer.Parent = content
+	local fdot = Instance.new("Frame")
+	fdot.Size = UDim2.fromOffset(7, 7)
+	fdot.Position = UDim2.fromOffset(12, 10)
+	fdot.BackgroundColor3 = T.accent
+	fdot.BorderSizePixel = 0
+	fdot.Parent = footer
+	corner(fdot, 4)
+	local statusLbl = Instance.new("TextLabel")
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Position = UDim2.fromOffset(26, 0)
+	statusLbl.Size = UDim2.new(1, -36, 1, 0)
+	statusLbl.Font = Enum.Font.Gotham
+	statusLbl.TextSize = 11
+	statusLbl.TextColor3 = T.sub
+	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	statusLbl.Text = "idle"
+	statusLbl.Parent = footer
 
-	local pages = {}
-	local tabButtons = {}
+	-- page area (above footer) -----------------------------------------
+	local pageArea = Instance.new("Frame")
+	pageArea.Size = UDim2.new(1, 0, 1, -26)
+	pageArea.BackgroundTransparency = 1
+	pageArea.Parent = content
 
-	local function makePage()
-		local p = Instance.new("ScrollingFrame")
-		p.Size = UDim2.new(1, 0, 1, -30)
-		p.Position = UDim2.fromOffset(0, 4)
-		p.BackgroundTransparency = 1
-		p.BorderSizePixel = 0
-		p.ScrollBarThickness = 3
-		p.ScrollBarImageColor3 = T.accent
-		p.CanvasSize = UDim2.new()
-		p.AutomaticCanvasSize = Enum.AutomaticSize.Y
-		p.Visible = false
-		p.Parent = content
-		pad(p, 14, 12, 10, 10)
-		local list = Instance.new("UIListLayout")
-		list.Padding = UDim.new(0, 8)
-		list.SortOrder = Enum.SortOrder.LayoutOrder
-		list.Parent = p
-		return p
+	-- generic widgets ---------------------------------------------------
+	local ord = {}
+	local function nextOrd(colv)
+		ord[colv] = (ord[colv] or 0) + 1
+		return ord[colv]
 	end
 
-	local current
-	local function selectTab(key)
-		for k, pg in pairs(pages) do
-			pg.Visible = (k == key)
-		end
-		for k, btn in pairs(tabButtons) do
-			local on = (k == key)
-			btn.BackgroundColor3 = on and T.surface2 or T.side
-			btn.TextColor3 = on and T.accent or T.sub
-			local bar = btn:FindFirstChild("bar")
-			if bar then
-				bar.Visible = on
-			end
-		end
-		current = key
+	local function addHeader(colv, txt, first)
+		local h = Instance.new("TextLabel")
+		h.Size = UDim2.new(1, 0, 0, first and 16 or 26)
+		h.LayoutOrder = nextOrd(colv)
+		h.BackgroundTransparency = 1
+		h.Font = Enum.Font.GothamBold
+		h.TextSize = 10
+		h.TextColor3 = T.sub
+		h.TextXAlignment = Enum.TextXAlignment.Left
+		h.TextYAlignment = Enum.TextYAlignment.Bottom
+		h.Text = string.upper(txt)
+		h.Parent = colv
 	end
 
-	local TAB_ORDER = { "fishing", "sell", "player", "teleport", "config" }
-	local TAB_LABEL = {
-		fishing = "FISHING",
-		sell = "SELL",
-		player = "PLAYER",
-		teleport = "TELEPORT",
-		config = "CONFIG",
-	}
-	for i, key in ipairs(TAB_ORDER) do
-		pages[key] = makePage()
-		local btn = Instance.new("TextButton")
-		btn.Size = UDim2.new(1, 0, 0, 30)
-		btn.LayoutOrder = i
-		btn.BackgroundColor3 = T.side
-		btn.AutoButtonColor = false
-		btn.Font = Enum.Font.GothamBold
-		btn.TextSize = 12
-		btn.TextColor3 = T.sub
-		btn.Text = TAB_LABEL[key]
-		btn.TextXAlignment = Enum.TextXAlignment.Left
-		btn.Parent = sidebar
-		corner(btn, 6)
-		pad(btn, 14, 6, 0, 0)
-		local bar = Instance.new("Frame")
-		bar.Name = "bar"
-		bar.Size = UDim2.fromOffset(3, 16)
-		bar.Position = UDim2.fromOffset(3, 7)
-		bar.BackgroundColor3 = T.accent
-		bar.BorderSizePixel = 0
-		bar.Visible = false
-		bar.Parent = btn
-		corner(bar, 2)
-		tabButtons[key] = btn
-		btn.Activated:Connect(function()
-			selectTab(key)
-		end)
-	end
+	local function addCheck(colv, key, label, onChange)
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, 0, 0, 28)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.AutoButtonColor = false
+		row.Text = ""
+		row.Parent = colv
 
-	-- row helpers
-	local function row(page, order, h)
-		local f = Instance.new("Frame")
-		f.Size = UDim2.new(1, 0, 0, h or 40)
-		f.LayoutOrder = order
-		f.BackgroundColor3 = T.surface
-		f.BorderSizePixel = 0
-		f.Parent = page
-		corner(f, 6)
-		stroke(f, T.line, 1)
-		return f
-	end
+		local box = Instance.new("Frame")
+		box.Size = UDim2.fromOffset(17, 17)
+		box.Position = UDim2.fromOffset(0, 6)
+		box.BackgroundColor3 = CFG[key] and T.accent or T.surf
+		box.BorderSizePixel = 0
+		box.Parent = row
+		corner(box, 4)
+		local bst = stroke(box, CFG[key] and T.accent or T.line, 1)
+		local tick = Instance.new("TextLabel")
+		tick.BackgroundTransparency = 1
+		tick.Size = UDim2.fromScale(1, 1)
+		tick.Font = Enum.Font.GothamBold
+		tick.TextSize = 12
+		tick.TextColor3 = Color3.fromRGB(255, 255, 255)
+		tick.Text = "✓"
+		tick.Visible = CFG[key] == true
+		tick.Parent = box
 
-	local function rowText(f, titleTxt, descTxt)
-		local tl = Instance.new("TextLabel")
-		tl.BackgroundTransparency = 1
-		tl.Position = UDim2.fromOffset(12, 6)
-		tl.Size = UDim2.new(1, -74, 0, 16)
-		tl.Font = Enum.Font.GothamBold
-		tl.TextSize = 13
-		tl.TextColor3 = T.text
-		tl.TextXAlignment = Enum.TextXAlignment.Left
-		tl.Text = titleTxt
-		tl.Parent = f
-		if descTxt then
-			local dl = Instance.new("TextLabel")
-			dl.BackgroundTransparency = 1
-			dl.Position = UDim2.fromOffset(12, 22)
-			dl.Size = UDim2.new(1, -74, 0, 13)
-			dl.Font = Enum.Font.GothamMedium
-			dl.TextSize = 11
-			dl.TextColor3 = T.sub
-			dl.TextXAlignment = Enum.TextXAlignment.Left
-			dl.Text = descTxt
-			dl.Parent = f
-		end
-	end
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Position = UDim2.fromOffset(27, 0)
+		lbl.Size = UDim2.new(1, -27, 1, 0)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = CFG[key] and T.text or T.sub
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
 
-	local function toggle(page, order, key, titleTxt, descTxt, onChange)
-		local f = row(page, order, 40)
-		rowText(f, titleTxt, descTxt)
-		local sw = Instance.new("TextButton")
-		sw.Size = UDim2.fromOffset(42, 22)
-		sw.Position = UDim2.new(1, -54, 0.5, -11)
-		sw.BackgroundColor3 = CFG[key] and T.accent or T.track
-		sw.Text = ""
-		sw.AutoButtonColor = false
-		sw.Parent = f
-		corner(sw, 11)
-		local knob = Instance.new("Frame")
-		knob.Size = UDim2.fromOffset(16, 16)
-		knob.Position = CFG[key] and UDim2.new(1, -19, 0.5, -8) or UDim2.fromOffset(3, 3)
-		knob.BackgroundColor3 = Color3.fromRGB(245, 248, 252)
-		knob.BorderSizePixel = 0
-		knob.Parent = sw
-		corner(knob, 8)
 		local function render()
-			sw.BackgroundColor3 = CFG[key] and T.accent or T.track
-			knob.Position = CFG[key] and UDim2.new(1, -19, 0.5, -8) or UDim2.fromOffset(3, 3)
+			box.BackgroundColor3 = CFG[key] and T.accent or T.surf
+			bst.Color = CFG[key] and T.accent or T.line
+			tick.Visible = CFG[key] == true
+			lbl.TextColor3 = CFG[key] and T.text or T.sub
 		end
-		sw.Activated:Connect(function()
+		row.Activated:Connect(function()
 			CFG[key] = not CFG[key]
 			render()
 			if onChange then
-				onChange(CFG[key])
+				pcall(onChange, CFG[key])
 			end
 			saveConfig()
 		end)
 		return render
 	end
 
-	local function slider(page, order, key, titleTxt, min, max, step, suffix)
-		local f = row(page, order, 48)
-		rowText(f, titleTxt, nil)
+	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 46)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.Parent = colv
+
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Size = UDim2.new(1, -70, 0, 18)
+		lbl.Position = UDim2.fromOffset(0, 2)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = T.text
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
 		local val = Instance.new("TextLabel")
 		val.BackgroundTransparency = 1
-		val.Position = UDim2.new(1, -72, 0, 6)
-		val.Size = UDim2.fromOffset(60, 16)
+		val.Size = UDim2.fromOffset(70, 18)
+		val.Position = UDim2.new(1, -70, 0, 2)
 		val.Font = Enum.Font.GothamBold
 		val.TextSize = 12
 		val.TextColor3 = T.accent
 		val.TextXAlignment = Enum.TextXAlignment.Right
-		val.Text = tostring(CFG[key]) .. (suffix or "")
-		val.Parent = f
+		val.Parent = row
+
 		local track = Instance.new("Frame")
-		track.Size = UDim2.new(1, -24, 0, 6)
-		track.Position = UDim2.new(0, 12, 1, -14)
+		track.Size = UDim2.new(1, 0, 0, 6)
+		track.Position = UDim2.fromOffset(0, 28)
 		track.BackgroundColor3 = T.track
 		track.BorderSizePixel = 0
-		track.Parent = f
+		track.Parent = row
 		corner(track, 3)
 		local fill = Instance.new("Frame")
 		fill.BackgroundColor3 = T.accent
 		fill.BorderSizePixel = 0
+		fill.Size = UDim2.new(0, 0, 1, 0)
 		fill.Parent = track
 		corner(fill, 3)
-		local function render()
-			local a = (CFG[key] - min) / (max - min)
-			a = math.clamp(a, 0, 1)
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(12, 12)
+		knob.AnchorPoint = Vector2.new(0.5, 0.5)
+		knob.Position = UDim2.new(0, 0, 0.5, 0)
+		knob.BackgroundColor3 = Color3.fromRGB(245, 248, 252)
+		knob.BorderSizePixel = 0
+		knob.Parent = track
+		corner(knob, 6)
+
+		local function fmt(v)
+			if step < 1 then
+				return string.format("%.2f%s", v, suffix or "")
+			end
+			return string.format("%d%s", math.floor(v + 0.5), suffix or "")
+		end
+		local function apply(v)
+			v = math.clamp(v, lo, hi)
+			v = lo + math.floor((v - lo) / step + 0.5) * step
+			v = math.clamp(v, lo, hi)
+			CFG[key] = v
+			local a = (v - lo) / (hi - lo)
 			fill.Size = UDim2.new(a, 0, 1, 0)
-			local shown = CFG[key]
-			if step >= 1 then
-				shown = math.floor(shown + 0.5)
-			else
-				shown = math.floor(shown * 100 + 0.5) / 100
-			end
-			val.Text = tostring(shown) .. (suffix or "")
+			knob.Position = UDim2.new(a, 0, 0.5, 0)
+			val.Text = fmt(v)
 		end
-		render()
+		apply(CFG[key] or lo)
+
 		local dragging = false
-		local function setFrom(x)
-			local a = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
-			local raw = min + a * (max - min)
-			raw = math.floor(raw / step + 0.5) * step
-			CFG[key] = math.clamp(raw, min, max)
-			render()
+		local function fromX(px)
+			local a = math.clamp((px - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+			apply(lo + a * (hi - lo))
 		end
-		track.InputBegan:Connect(function(io)
-			if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
+		track.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 				dragging = true
-				setFrom(io.Position.X)
+				fromX(i.Position.X)
 			end
 		end)
-		UserInputService.InputChanged:Connect(function(io)
-			if dragging and (io.UserInputType == Enum.UserInputType.MouseMovement or io.UserInputType == Enum.UserInputType.Touch) then
-				setFrom(io.Position.X)
+		UserInputService.InputChanged:Connect(function(i)
+			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				fromX(i.Position.X)
 			end
 		end)
-		UserInputService.InputEnded:Connect(function(io)
-			if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
+		UserInputService.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 				if dragging then
 					dragging = false
+					if onChange then
+						pcall(onChange, CFG[key])
+					end
 					saveConfig()
 				end
 			end
 		end)
 	end
 
-	local function button(page, order, titleTxt, descTxt, label, onClick)
-		local f = row(page, order, 40)
-		rowText(f, titleTxt, descTxt)
+	local function addButton(colv, label, onClick)
 		local b = Instance.new("TextButton")
-		b.Size = UDim2.fromOffset(74, 26)
-		b.Position = UDim2.new(1, -86, 0.5, -13)
+		b.Size = UDim2.new(1, 0, 0, 32)
+		b.LayoutOrder = nextOrd(colv)
 		b.BackgroundColor3 = T.accent
-		b.Text = label
-		b.Font = Enum.Font.GothamBold
-		b.TextSize = 12
-		b.TextColor3 = Color3.fromRGB(10, 14, 16)
 		b.AutoButtonColor = true
-		b.Parent = f
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 13
+		b.TextColor3 = Color3.fromRGB(8, 14, 20)
+		b.Text = label
+		b.Parent = colv
 		corner(b, 6)
-		b.Activated:Connect(onClick)
+		b.Activated:Connect(function()
+			pcall(onClick)
+		end)
+		return b
 	end
 
-	-- ===== FISHING tab =====
-	toggle(pages.fishing, 1, "AutoFish", "Auto fish", "Cast, reel and dismiss on loop", nil)
-	toggle(pages.fishing, 2, "AutoReel", "Auto reel only", "Just win the fight, you cast", nil)
-	toggle(pages.fishing, 3, "AutoDismiss", "Auto dismiss catches", "Skip the catch card", nil)
-	slider(pages.fishing, 4, "CastPower", "Cast power", 0.1, 1.5, 0.05, "s")
-	slider(pages.fishing, 5, "ReelDelay", "Reel delay", 0.03, 0.3, 0.01, "s")
+	local function addText(colv, txt)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, 0, 0, 20)
+		l.LayoutOrder = nextOrd(colv)
+		l.BackgroundTransparency = 1
+		l.Font = Enum.Font.Gotham
+		l.TextSize = 12
+		l.TextColor3 = T.dim
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.Text = txt
+		l.Parent = colv
+		return l
+	end
 
-	-- ===== SELL tab =====
-	toggle(pages.sell, 1, "AutoSell", "Auto sell", "Game's auto-sell on catch", function(on)
+	-- page + two columns ------------------------------------------------
+	local pages = {}
+	local function makePage(name)
+		local page = Instance.new("Frame")
+		page.Name = name
+		page.Size = UDim2.fromScale(1, 1)
+		page.BackgroundTransparency = 1
+		page.Visible = false
+		page.Parent = pageArea
+
+		local function makeCol(xScale, xOff, wAdj)
+			local col = Instance.new("ScrollingFrame")
+			col.Size = UDim2.new(0.5, wAdj, 1, -24)
+			col.Position = UDim2.new(xScale, xOff, 0, 14)
+			col.BackgroundTransparency = 1
+			col.BorderSizePixel = 0
+			col.ScrollBarThickness = 3
+			col.ScrollBarImageColor3 = T.line
+			col.CanvasSize = UDim2.new()
+			col.AutomaticCanvasSize = Enum.AutomaticSize.Y
+			col.Parent = page
+			padAll(col, 16, 0, 14, 10)
+			local lay = Instance.new("UIListLayout")
+			lay.Padding = UDim.new(0, 2)
+			lay.SortOrder = Enum.SortOrder.LayoutOrder
+			lay.Parent = col
+			return col
+		end
+		local L = makeCol(0, 0, -16)
+		local R = makeCol(0.5, 8, -24)
+
+		local divider = Instance.new("Frame")
+		divider.Size = UDim2.new(0, 1, 1, -36)
+		divider.Position = UDim2.new(0.5, 0, 0, 18)
+		divider.BackgroundColor3 = T.line
+		divider.BorderSizePixel = 0
+		divider.Parent = page
+
+		pages[name] = page
+		return page, L, R
+	end
+
+	-- tabs sidebar ------------------------------------------------------
+	local tabBtns = {}
+	local current
+	local function selectTab(name)
+		current = name
+		for n, p in pairs(pages) do
+			p.Visible = (n == name)
+		end
+		for n, t in pairs(tabBtns) do
+			local on = (n == name)
+			t.bg.BackgroundTransparency = on and 0 or 1
+			t.barI.Visible = on
+			t.icon.ImageColor3 = on and T.accent or T.sub
+			t.lbl.TextColor3 = on and T.text or T.sub
+		end
+	end
+
+	local function addTab(name, iconId)
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(1, 0, 0, 34)
+		holder.BackgroundTransparency = 1
+		holder.LayoutOrder = #tabBtns + 1
+		holder.Parent = tabHolder
+
+		local bg = Instance.new("TextButton")
+		bg.Size = UDim2.fromScale(1, 1)
+		bg.BackgroundColor3 = T.surf2
+		bg.BackgroundTransparency = 1
+		bg.AutoButtonColor = false
+		bg.Text = ""
+		bg.Parent = holder
+		corner(bg, 6)
+
+		local barI = Instance.new("Frame")
+		barI.Size = UDim2.fromOffset(3, 16)
+		barI.Position = UDim2.fromOffset(2, 9)
+		barI.BackgroundColor3 = T.accent
+		barI.BorderSizePixel = 0
+		barI.Visible = false
+		barI.Parent = holder
+		corner(barI, 2)
+
+		local icon = Instance.new("ImageLabel")
+		icon.Size = UDim2.fromOffset(16, 16)
+		icon.Position = UDim2.fromOffset(12, 9)
+		icon.BackgroundTransparency = 1
+		icon.Image = iconId
+		icon.ImageColor3 = T.sub
+		icon.Parent = holder
+
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Position = UDim2.fromOffset(36, 0)
+		lbl.Size = UDim2.new(1, -40, 1, 0)
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 12
+		lbl.TextColor3 = T.sub
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = name
+		lbl.Parent = holder
+
+		tabBtns[name] = { bg = bg, barI = barI, icon = icon, lbl = lbl }
+		bg.Activated:Connect(function()
+			selectTab(name)
+		end)
+	end
+
+	-- toast -------------------------------------------------------------
+	local function uiNotify(txt)
+		local n = Instance.new("TextLabel")
+		n.AnchorPoint = Vector2.new(0.5, 0)
+		n.Position = UDim2.new(0.5, 0, 0, 6)
+		n.Size = UDim2.fromOffset(260, 30)
+		n.BackgroundColor3 = T.surf2
+		n.BorderSizePixel = 0
+		n.Font = Enum.Font.GothamMedium
+		n.TextSize = 12
+		n.TextColor3 = T.text
+		n.Text = txt
+		n.Parent = gui
+		corner(n, 6)
+		stroke(n, T.accent, 1)
+		task.spawn(function()
+			task.wait(2.2)
+			n:Destroy()
+		end)
+	end
+
+	-- build tabs + pages -----------------------------------------------
+	addTab("FISHING", "rbxassetid://9080411921")
+	addTab("PLAYER", "rbxassetid://9080411832")
+	addTab("SETTINGS", "rbxassetid://9080412063")
+
+	local _, fL, fR = makePage("FISHING")
+	addHeader(fL, "Auto fish", true)
+	addCheck(fL, "AutoFish", "Auto fish")
+	addCheck(fL, "AutoReel", "Auto reel only")
+	addCheck(fL, "AutoDismiss", "Auto dismiss catches")
+	addHeader(fL, "Timing")
+	addSlider(fL, "CastPower", "Cast power", 0.1, 2.0, 0.05, "s")
+	addSlider(fL, "ReelDelay", "Reel delay", 0.03, 0.3, 0.01, "s")
+	addHeader(fR, "Sell", true)
+	addCheck(fR, "AutoSell", "Auto sell bucket", function(on)
 		setAutoSell(on)
 	end)
-	slider(pages.sell, 2, "SellUnder", "Auto-sell under", 0, 100000, 100, "")
-	toggle(pages.sell, 3, "KeepFishing", "Keep fishing", "Re-cast after selling", function(on)
+	addCheck(fR, "KeepFishing", "Keep fishing", function(on)
 		setKeepFishing(on)
 	end)
-	button(pages.sell, 4, "Sell now", "Empty your bucket", "SELL", function()
+	addSlider(fR, "SellUnder", "Auto-sell under", 0, 50000, 500, "", function()
+		if CFG.AutoSell then
+			setAutoSell(true)
+		end
+	end)
+	addButton(fR, "Sell bucket now", function()
 		sellNow()
-		if uiNotify then
-			uiNotify("Sold bucket")
-		end
+		uiNotify("sell request sent")
 	end)
 
-	-- ===== PLAYER tab =====
-	toggle(pages.player, 1, "WalkSpeedOn", "Walk speed", "Override your walk speed", nil)
-	slider(pages.player, 2, "WalkSpeed", "Speed", 16, 120, 1, "")
-	toggle(pages.player, 3, "JumpOn", "Jump power", "Override jump power", nil)
-	slider(pages.player, 4, "JumpPower", "Power", 50, 300, 1, "")
-	toggle(pages.player, 5, "InfJump", "Infinite jump", "Jump in mid-air", nil)
-	toggle(pages.player, 6, "Noclip", "Noclip", "Walk through parts", function(on)
-		if not on then
-			setNoclip(false)
-		end
+	local _, pL, pR = makePage("PLAYER")
+	addHeader(pL, "Movement", true)
+	addCheck(pL, "WalkSpeedOn", "Walk speed")
+	addSlider(pL, "WalkSpeed", "Speed", 16, 150, 2)
+	addCheck(pL, "JumpOn", "Jump power")
+	addSlider(pL, "JumpPower", "Jump", 50, 250, 5)
+	addCheck(pL, "InfJump", "Infinite jump")
+	addHeader(pR, "Noclip / fly", true)
+	addCheck(pR, "Noclip", "Noclip", function(on)
+		setNoclip(on)
 	end)
-	toggle(pages.player, 7, "Fly", "Fly", "WASD + Space/Shift", nil)
-	slider(pages.player, 8, "FlySpeed", "Fly speed", 20, 200, 5, "")
-
-	-- ===== TELEPORT tab =====
-	button(pages.teleport, 1, "My dock", "Stand on your fishing pad", "GO", function()
+	addCheck(pR, "Fly", "Fly (WASD / Space / Shift)")
+	addSlider(pR, "FlySpeed", "Fly speed", 20, 250, 5)
+	addHeader(pR, "Teleport")
+	addButton(pR, "To my dock", function()
 		local plot = findMyPlot()
-		local root = hrp()
-		if plot and root then
-			root.CFrame = CFrame.new(plot.Position + Vector3.new(0, 4, 0))
-		elseif uiNotify then
-			uiNotify("No plot found - pick a plot first")
+		local r = hrp()
+		if plot and r then
+			r.CFrame = CFrame.new(plot.Position + Vector3.new(0, 4, 0))
+			uiNotify("teleported to dock")
+		else
+			uiNotify("dock not found — move closer")
 		end
 	end)
-	local tpLabel = Instance.new("TextLabel")
-	tpLabel.Size = UDim2.new(1, 0, 0, 56)
-	tpLabel.LayoutOrder = 2
-	tpLabel.BackgroundTransparency = 1
-	tpLabel.Font = Enum.Font.GothamMedium
-	tpLabel.TextSize = 11
-	tpLabel.TextColor3 = T.sub
-	tpLabel.TextWrapped = true
-	tpLabel.TextYAlignment = Enum.TextYAlignment.Top
-	tpLabel.TextXAlignment = Enum.TextXAlignment.Left
-	tpLabel.Text = "You fish from your own plot. If auto-fish says \"stand on your dock\", hit GO to snap onto your pad, then turn auto-fish on."
-	tpLabel.Parent = pages.teleport
 
-	-- ===== CONFIG tab =====
-	button(pages.config, 1, "Theme", "Eulen / Midnight", "SWAP", function()
-		CFG.Theme = CFG.Theme == "eulen" and "midnight" or "eulen"
+	local _, sL, sR = makePage("SETTINGS")
+	addHeader(sL, "Interface", true)
+	addButton(sL, "Accent: " .. (CFG.Theme == "turquoise" and "Turquoise" or "Blue"), function()
+		CFG.Theme = (CFG.Theme == "turquoise") and "eulen" or "turquoise"
 		saveConfig()
-		if uiNotify then
-			uiNotify("Theme: " .. CFG.Theme .. " - reopen to apply")
-		end
+		uiNotify("accent saved — re-execute to apply")
 	end)
-	button(pages.config, 2, "Save config", "Write settings to file", "SAVE", function()
+	addButton(sL, "Save config", function()
 		saveConfig()
-		if uiNotify then
-			uiNotify(hasFS() and "Config saved" or "No file access in this executor")
-		end
+		uiNotify("config saved")
 	end)
-	local cfgLabel = Instance.new("TextLabel")
-	cfgLabel.Size = UDim2.new(1, 0, 0, 40)
-	cfgLabel.LayoutOrder = 3
-	cfgLabel.BackgroundTransparency = 1
-	cfgLabel.Font = Enum.Font.GothamMedium
-	cfgLabel.TextSize = 11
-	cfgLabel.TextColor3 = T.sub
-	cfgLabel.TextWrapped = true
-	cfgLabel.TextYAlignment = Enum.TextYAlignment.Top
-	cfgLabel.TextXAlignment = Enum.TextXAlignment.Left
-	cfgLabel.Text = "Hide / show the menu with Right Ctrl. Settings auto-save when you change them."
-	cfgLabel.Parent = pages.config
+	addHeader(sL, "Menu")
+	addText(sL, "Toggle menu: Right Ctrl")
+	addText(sL, "Drag the title bar to move")
+	addHeader(sR, "Status", true)
+	local remoteLine = addText(sR, "")
+	remoteLine.Text = "remotes: " .. ((ActionRemote and RequestRemote) and "linked" or "MISSING")
+	remoteLine.TextColor3 = (ActionRemote and RequestRemote) and T.sub or Color3.fromRGB(230, 120, 120)
+	local plotLine = addText(sR, "plot: --")
+	addText(sR, "build: b0003")
 
-	selectTab("fishing")
+	selectTab("FISHING")
 
-	-- toast
-	local toast = Instance.new("TextLabel")
-	toast.Size = UDim2.fromOffset(240, 30)
-	toast.Position = UDim2.new(0.5, -120, 0, 8)
-	toast.BackgroundColor3 = T.surface2
-	toast.BackgroundTransparency = 0.05
-	toast.Font = Enum.Font.GothamBold
-	toast.TextSize = 12
-	toast.TextColor3 = T.text
-	toast.Text = ""
-	toast.Visible = false
-	toast.Parent = gui
-	corner(toast, 6)
-	stroke(toast, T.accent, 1)
-	local toastId = 0
-	uiNotify = function(msg)
-		toast.Text = msg
-		toast.Visible = true
-		toastId += 1
-		local mine = toastId
-		task.delay(2.2, function()
-			if toastId == mine then
-				toast.Visible = false
+	-- drag --------------------------------------------------------------
+	do
+		local dragging, dragStart, startPos = false, nil, nil
+		bar.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				dragStart = i.Position
+				startPos = win.Position
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(i)
+			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				local d = i.Position - dragStart
+				win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end)
+		UserInputService.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
 			end
 		end)
 	end
 
-	-- footer status
-	task.spawn(function()
-		while running and gui.Parent do
-			task.wait(0.2)
-			local cash = attr("Cash")
-			local bag = attr("BagCount")
-			local extra = ""
-			if cash then
-				extra = extra .. "  ·  $" .. tostring(cash)
-			end
-			if bag then
-				extra = extra .. "  ·  bag " .. tostring(bag)
-			end
-			footer.Text = "● " .. tostring(stats.status) .. extra
-		end
-	end)
-
-	-- drag
-	local dragging, dragStart, startPos = false, nil, nil
-	topBar.InputBegan:Connect(function(io)
-		if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			dragStart = io.Position
-			startPos = win.Position
-		end
-	end)
-	UserInputService.InputChanged:Connect(function(io)
-		if dragging and (io.UserInputType == Enum.UserInputType.MouseMovement or io.UserInputType == Enum.UserInputType.Touch) then
-			local d = io.Position - dragStart
-			win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-		end
-	end)
-	UserInputService.InputEnded:Connect(function(io)
-		if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
-			dragging = false
-		end
-	end)
-
-	-- minimize / reopen
-	local reopen = Instance.new("TextButton")
-	reopen.Size = UDim2.fromOffset(120, 34)
-	reopen.Position = UDim2.new(0, 16, 0, 16)
-	reopen.BackgroundColor3 = T.side
-	reopen.Text = "🎣 FISHING HUB"
-	reopen.Font = Enum.Font.GothamBold
-	reopen.TextSize = 12
-	reopen.TextColor3 = T.accent
-	reopen.Visible = false
-	reopen.Parent = gui
-	corner(reopen, 8)
-	stroke(reopen, T.accent, 1)
-
+	-- minimize / close --------------------------------------------------
+	local collapsed = false
 	minBtn.Activated:Connect(function()
-		win.Visible = false
-		reopen.Visible = true
-	end)
-	reopen.Activated:Connect(function()
-		win.Visible = true
-		reopen.Visible = false
+		collapsed = not collapsed
+		body.Visible = not collapsed
+		win.Size = collapsed and UDim2.fromOffset(640, 38) or UDim2.fromOffset(640, 470)
 	end)
 	closeBtn.Activated:Connect(function()
 		win.Visible = false
-		reopen.Visible = true
+		uiNotify("Right Ctrl to reopen")
 	end)
-
-	table.insert(connections, UserInputService.InputBegan:Connect(function(io, gpe)
+	table.insert(connections, UserInputService.InputBegan:Connect(function(i, gpe)
 		if gpe then
 			return
 		end
-		if io.KeyCode == CFG.HideKey then
+		if i.KeyCode == CFG.HideKey then
 			win.Visible = not win.Visible
-			if win.Visible then
-				reopen.Visible = false
-			end
 		end
 	end))
+
+	-- footer updater ----------------------------------------------------
+	task.spawn(function()
+		while running and gui.Parent do
+			task.wait(0.3)
+			local cash = attr("Cash")
+			local bag = attr("BagCount")
+			local parts = { stats.status or "idle" }
+			if cash ~= nil then
+				table.insert(parts, "$" .. tostring(cash))
+			end
+			if bag ~= nil then
+				table.insert(parts, "bag " .. tostring(bag))
+			end
+			statusLbl.Text = table.concat(parts, "  ·  ")
+			local plot = findMyPlot()
+			plotLine.Text = "plot: " .. (plot and ("index " .. tostring(attr("PlotIndex"))) or "not on pad")
+		end
+	end)
 
 	return gui
 end
@@ -985,12 +1044,12 @@ _G.__FishingHub = {
 		setNoclip(false)
 		stopFly()
 		if theGui then
-			theGui:Destroy()
+			pcall(function()
+				theGui:Destroy()
+			end)
 		end
+		_G.__FishingHub = nil
 	end,
 	CFG = CFG,
 }
 
-if uiNotify then
-	uiNotify("Fishing Hub loaded")
-end
