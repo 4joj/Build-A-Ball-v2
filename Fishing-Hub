@@ -1,4 +1,4 @@
--- Fishing Hub  ·  Private Property Fishing  ·  by 1xjo  ·  b0004
+-- Fishing Hub  ·  Private Property Fishing  ·  by 1xjo  ·  b0005
 -- Eulen-style GUI. All remotes/attributes taken from the game's own client
 -- (Shared.Net, FishingController, Fight, Dock, PondPanel), nothing invented.
 
@@ -88,10 +88,12 @@ local CFG = {
 	AutoDismiss = true,
 	CastPower = 0.5,
 	ReelDelay = 0.05,
+	MaxReel = true, -- send max legit weight (gamepad 1.2x, ceiling-clamped)
 
 	AutoSell = false,
 	SellUnder = 0,
 	KeepFishing = false,
+	AutoRebirth = false,
 
 	WalkSpeedOn = false,
 	WalkSpeed = 24,
@@ -148,22 +150,52 @@ loadConfig()
 local stats = { status = "idle", caught = 0 }
 
 -- ============================ fishing ============================
-local castAt, reelN = 0, 0
+local castAt = 0
 local FIGHT_STATES = { Calm = true, Alert = true, Chase = true }
 
--- reel: fire ReelPress at the game's send cap (~20/s) during a fight
+-- Fight tuning, read straight from the game's own config so the reel sends
+-- server-valid values instead of guesses:
+--   Config.Fight.SendCap  = 20      (sends/sec cap)
+--   Chase.Fight.CapRate   = 10      (weight ceiling grows 10/sec)
+--   Chase.Fight.CapBurst  = 4       (starting ceiling)
+--   Chase.Fight.DeviceWeight.gamepad = 1.2  (gamepad press is worth 1.2x)
+--   Config.Fight.ComboGap = 0.4
+-- The client clamps weight to CapBurst + CapRate*elapsed (never above it),
+-- so we mirror that exactly: declaring gamepad + riding the ceiling is the
+-- strongest a legitimate masher could ever send.
+local SEND_CAP, CAP_RATE, CAP_BURST, COMBO_GAP, GP_WEIGHT = 20, 10, 4, 0.4, 1.2
+
+-- reel: fire ReelPress at the send cap during a fight, with the real weight model
 task.spawn(function()
-	local n = 0
+	local fs = nil -- per-fight accumulator, nil when not fighting
 	while running do
-		task.wait(math.max(0.03, CFG.ReelDelay))
-		if (CFG.AutoFish or CFG.AutoReel) and attr("HeldFish") == nil then
-			local s = attr("FishState")
-			if FIGHT_STATES[s] then
-				n += 1
-				reelN = n
-				action("ReelPress", { device = "mouse", n = n, w = n, combo = 1 })
+		task.wait(math.max(1 / SEND_CAP, CFG.ReelDelay))
+		local s = attr("FishState")
+		if not (CFG.AutoFish or CFG.AutoReel) or attr("HeldFish") ~= nil or not FIGHT_STATES[s] then
+			fs = nil
+		else
+			local now = Workspace:GetServerTimeNow()
+			if not fs then
+				-- first press of the fight = the hook (client sends just the device)
+				fs = { startAt = now, counted = 0, weighted = 0, tokens = CAP_BURST, tokensAt = now, combo = 0, lastAt = os.clock() }
+				action("ReelPress", { device = "gamepad" })
 			else
-				n = 0
+				fs.tokens = math.min(CAP_BURST, fs.tokens + (now - fs.tokensAt) * CAP_RATE)
+				fs.tokensAt = now
+				if fs.tokens >= 1 then
+					fs.tokens = fs.tokens - 1
+					fs.counted = fs.counted + 1
+					local elapsed = math.max(now - fs.startAt, 0)
+					local ceiling = math.max(CAP_BURST + CAP_RATE * elapsed, fs.counted)
+					if CFG.MaxReel then
+						fs.weighted = ceiling
+					else
+						fs.weighted = math.max(math.min(fs.weighted + GP_WEIGHT, ceiling), fs.counted)
+					end
+				end
+				fs.combo = (os.clock() - fs.lastAt > COMBO_GAP) and 1 or (fs.combo + 1)
+				fs.lastAt = os.clock()
+				action("ReelPress", { device = "gamepad", n = fs.counted, w = fs.weighted, combo = fs.combo })
 			end
 		end
 	end
@@ -190,7 +222,12 @@ task.spawn(function()
 					stats.status = "cast out"
 				end
 			elseif FIGHT_STATES[s] then
-				stats.status = "reeling (" .. tostring(s) .. ")"
+				local p = attr("FightP")
+				if type(p) == "number" then
+					stats.status = string.format("reeling (%s) %d%%", tostring(s), math.clamp(math.floor(p * 100 + 0.5), 0, 100))
+				else
+					stats.status = "reeling (" .. tostring(s) .. ")"
+				end
 			elseif s == "Writeup" then
 				if CFG.AutoDismiss then
 					action("Skip", { what = "reveal" })
@@ -226,6 +263,35 @@ end
 local function setKeepFishing(on)
 	request("SetKeepFishing", { on = on and true or false, where = "hud" })
 end
+
+-- ============================ rebirth ============================
+-- RebirthPanel fires request("Rebirth", {}) when Attr.RebirthReady == true and
+-- FishState is Idle; the server returns {ok=true} or {err="busy"}. We just
+-- automate that same gated call. Server validates eligibility, so this can't
+-- force a rebirth you haven't earned.
+local rebirthBackoff = 0
+task.spawn(function()
+	while running do
+		task.wait(1.0)
+		if CFG.AutoRebirth and attr("RebirthReady") == true and os.clock() >= rebirthBackoff then
+			local s = attr("FishState")
+			if s == nil or s == "Idle" then
+				local ok, res = request("Rebirth", {})
+				if ok and type(res) == "table" then
+					if res.ok then
+						rebirthBackoff = os.clock() + 1.0
+					elseif res.err == "busy" then
+						rebirthBackoff = os.clock() + 2.6
+					else
+						rebirthBackoff = os.clock() + 3.0
+					end
+				else
+					rebirthBackoff = os.clock() + 3.0
+				end
+			end
+		end
+	end
+end)
 
 -- ============================ player mods ============================
 local noclipConn
@@ -480,7 +546,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Private Property Fishing  ·  by 1xjo  ·  b0004"
+	subLbl.Text = "Private Property Fishing  ·  by 1xjo  ·  b0005"
 	subLbl.Parent = bar
 
 	local function barBtn(x, iconId, glyph)
@@ -949,6 +1015,7 @@ local function buildMenu()
 	addCheck(fL, "AutoFish", "Auto fish")
 	addCheck(fL, "AutoReel", "Auto reel only")
 	addCheck(fL, "AutoDismiss", "Auto dismiss catches")
+	addCheck(fL, "MaxReel", "Max reel weight (gamepad)")
 	addHeader(fL, "Timing", false, ICONS.bolt)
 	addSlider(fL, "CastPower", "Cast power", 0.1, 2.0, 0.05, "s")
 	addSlider(fL, "ReelDelay", "Reel delay", 0.03, 0.3, 0.01, "s")
@@ -968,6 +1035,9 @@ local function buildMenu()
 		sellNow()
 		uiNotify("sell request sent")
 	end, ICONS.sell)
+	addHeader(fR, "Rebirth", false, ICONS.bolt)
+	addCheck(fR, "AutoRebirth", "Auto rebirth when ready")
+	local rbLine = addText(fR, "rebirth: --")
 
 	local _, pL, pR = makePage("PLAYER")
 	addHeader(pL, "Movement", true, ICONS.run)
@@ -1013,7 +1083,7 @@ local function buildMenu()
 	remoteLine.Text = "remotes: " .. ((ActionRemote and RequestRemote) and "linked" or "MISSING")
 	remoteLine.TextColor3 = (ActionRemote and RequestRemote) and T.sub or Color3.fromRGB(230, 120, 120)
 	local plotLine = addText(sR, "plot: --")
-	addText(sR, "build: b0004")
+	addText(sR, "build: b0005")
 
 	selectTab("FISHING")
 
@@ -1076,6 +1146,18 @@ local function buildMenu()
 			statusLbl.Text = table.concat(parts, "  ·  ")
 			local plot = findMyPlot()
 			plotLine.Text = "plot: " .. (plot and ("index " .. tostring(attr("PlotIndex"))) or "not on pad")
+			if attr("RebirthReady") == true then
+				rbLine.Text = "rebirth: READY"
+				rbLine.TextColor3 = T.accent
+			else
+				local share = attr("RebirthShare")
+				if type(share) == "number" then
+					rbLine.Text = string.format("rebirth: %d%% to next", math.clamp(math.floor(share * 100 + 0.5), 0, 99))
+				else
+					rbLine.Text = "rebirth: --"
+				end
+				rbLine.TextColor3 = T.dim
+			end
 		end
 	end)
 
