@@ -77,6 +77,8 @@ local CFG = {
 	GiveUp = 90,
 	GodMode = false,
 	AutoRaid = false,
+	AutoAltar = false,
+	AltarX10 = true,
 	TpStage = 1,
 	TpChamber = 0,
 	EvolveEvery = 3,
@@ -1336,6 +1338,70 @@ local function raidStep()
 	end
 end
 
+-- auto mutagen altar: summon gear with Mutagen. Remotes.Gear:InvokeServer("Summon", {n})
+-- costs 10 Mutagen for x1, 100 for x10 (Gear.Spin.cost / Gear.Summon.tenCost). the altar
+-- is locked until Depths is unlocked (clear world 1), and you must stand at it (zone 15)
+local lastAltar, altarBlockUntil = 0, 0
+local function summonGear(n)
+	local r = R("Gear")
+	if not (r and r:IsA("RemoteFunction")) then
+		return false, "no remote"
+	end
+	local ok, a, b = pcall(function()
+		return r:InvokeServer("Summon", { n = n })
+	end)
+	if not ok then
+		return false, "busy"
+	end
+	if a == true or type(a) == "table" then
+		return true
+	end
+	return false, (type(b) == "string" and b) or (type(a) == "string" and a) or "busy"
+end
+
+local function altarStep()
+	if os.clock() - lastAltar < 1.5 then
+		return
+	end
+	lastAltar = os.clock()
+	local root = hrp()
+	if not root then
+		return
+	end
+	if os.clock() < altarBlockUntil then
+		stats.status = "altar: locked - unlock Depths (clear world 1)"
+		return
+	end
+	local bal = dataGet("Mutagen")
+	bal = type(bal) == "number" and bal or nil
+	if bal and bal < 10 then
+		stats.status = "altar: need Mutagen (have " .. tostring(bal) .. ") - farm the Depths"
+		return
+	end
+	local altar = findNamed("MutagenAltar")
+	if not altar then
+		stats.status = "altar: MutagenAltar not found"
+		return
+	end
+	if (root.Position - altar.Position).Magnitude > 12 then
+		root.CFrame = CFrame.new(altar.Position + Vector3.new(0, 4, 0))
+		return
+	end
+	local n = (CFG.AltarX10 and (not bal or bal >= 100)) and 10 or 1
+	local ok, why = summonGear(n)
+	if ok then
+		stats.summons = (stats.summons or 0) + n
+		stats.status = "altar: summoned x" .. n .. (bal and (" (Mutagen " .. tostring(bal) .. ")") or "")
+	elseif why == "locked" then
+		altarBlockUntil = os.clock() + 30
+		stats.status = "altar: locked - unlock Depths (clear world 1)"
+	elseif why == "mutagen" then
+		stats.status = "altar: out of Mutagen"
+	else
+		stats.status = "altar: " .. tostring(why)
+	end
+end
+
 -- player mods
 local function setNoclip(on)
 	if on then
@@ -1929,6 +1995,9 @@ task.spawn(function()
 		elseif CFG.AutoAttack then
 			setGameAutoAttack(true)
 		end
+		if CFG.AutoAltar then
+			altarStep()
+		end
 		if CFG.AutoRaid then
 			raidStep()
 		end
@@ -2255,7 +2324,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0532", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0533", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
@@ -2828,6 +2897,8 @@ local function buildMenu()
 	-- REWARDS
 	toggleRow(pages.rewards, 1, "AutoQuests", "Auto-claim quests", "Best-effort, server-validated")
 	toggleRow(pages.rewards, 4, "AutoRaid", "Auto-raid", "Hit the active boss raid for chests")
+	toggleRow(pages.rewards, 6, "AutoAltar", "Auto Mutagen Altar", "Stand at the altar and summon gear with Mutagen")
+	toggleRow(pages.rewards, 7, "AltarX10", "Altar: summon x10", "Spend 100 Mutagen at once when you can (off = x1)")
 	local codeCard = card(pages.rewards, 2, 92)
 	label(codeCard, "Redeem a code", 12, Enum.Font.GothamBold, T.text, {
 		Position = UDim2.fromOffset(14, 10),
