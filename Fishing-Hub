@@ -1,4 +1,4 @@
--- Fishing Hub  ·  Private Property Fishing  ·  by 1xjo  ·  b0003
+-- Fishing Hub  ·  Private Property Fishing  ·  by 1xjo  ·  b0004
 -- Eulen-style GUI. All remotes/attributes taken from the game's own client
 -- (Shared.Net, FishingController, Fight, Dock, PondPanel), nothing invented.
 
@@ -356,6 +356,24 @@ if CFG.Theme == "turquoise" then
 	T.accent = Color3.fromRGB(43, 224, 196)
 end
 
+-- icon images --------------------------------------------------------
+-- Every icon in the menu is an ImageLabel driven from this one table.
+-- I can't decode an asset id from the sandbox, so these are UNVERIFIED
+-- candidates: if any renders as a blank square on your build, swap the id
+-- here and nothing else changes. Clean feather/lucide-style marks.
+local ICONS = {
+	fishing  = "rbxassetid://7733765398", -- [unverified] waves / water
+	player   = "rbxassetid://7743878857", -- [unverified] person
+	settings = "rbxassetid://7734053495", -- [unverified] gear
+	minimize = "rbxassetid://7743878556", -- [unverified] minus
+	close    = "rbxassetid://7743878326", -- [unverified] x
+	sell     = "rbxassetid://7733964370", -- [unverified] cash
+	dock     = "rbxassetid://7733919708", -- [unverified] pin
+	bolt     = "rbxassetid://7733658133", -- [unverified] bolt (timing)
+	fish     = "rbxassetid://7733765398", -- [unverified] waves
+	run      = "rbxassetid://7743878857", -- [unverified] person (movement)
+}
+
 local function corner(o, r)
 	local c = Instance.new("UICorner")
 	c.CornerRadius = UDim.new(0, r or 6)
@@ -462,10 +480,10 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Private Property Fishing  ·  by 1xjo  ·  b0003"
+	subLbl.Text = "Private Property Fishing  ·  by 1xjo  ·  b0004"
 	subLbl.Parent = bar
 
-	local function barBtn(x, glyph)
+	local function barBtn(x, iconId, glyph)
 		local b = Instance.new("TextButton")
 		b.Size = UDim2.fromOffset(26, 26)
 		b.Position = UDim2.new(1, x, 0, 6)
@@ -474,13 +492,21 @@ local function buildMenu()
 		b.Font = Enum.Font.GothamBold
 		b.TextSize = 14
 		b.TextColor3 = T.sub
-		b.Text = glyph
+		b.Text = glyph -- fallback glyph behind the image
 		b.Parent = bar
 		corner(b, 6)
+		local img = Instance.new("ImageLabel")
+		img.AnchorPoint = Vector2.new(0.5, 0.5)
+		img.Position = UDim2.fromScale(0.5, 0.5)
+		img.Size = UDim2.fromOffset(13, 13)
+		img.BackgroundTransparency = 1
+		img.Image = iconId
+		img.ImageColor3 = T.sub
+		img.Parent = b
 		return b
 	end
-	local closeBtn = barBtn(-32, "X")
-	local minBtn = barBtn(-62, "-")
+	local closeBtn = barBtn(-32, ICONS.close, "X")
+	local minBtn = barBtn(-62, ICONS.minimize, "-")
 
 	-- body: sidebar + content -----------------------------------------
 	local body = Instance.new("Frame")
@@ -560,18 +586,33 @@ local function buildMenu()
 		return ord[colv]
 	end
 
-	local function addHeader(colv, txt, first)
-		local h = Instance.new("TextLabel")
+	local function addHeader(colv, txt, first, iconId)
+		local h = Instance.new("Frame")
 		h.Size = UDim2.new(1, 0, 0, first and 16 or 26)
 		h.LayoutOrder = nextOrd(colv)
 		h.BackgroundTransparency = 1
-		h.Font = Enum.Font.GothamBold
-		h.TextSize = 10
-		h.TextColor3 = T.sub
-		h.TextXAlignment = Enum.TextXAlignment.Left
-		h.TextYAlignment = Enum.TextYAlignment.Bottom
-		h.Text = string.upper(txt)
 		h.Parent = colv
+		local ic = Instance.new("ImageLabel")
+		ic.AnchorPoint = Vector2.new(0, 1)
+		ic.Position = UDim2.new(0, 0, 1, -1)
+		ic.Size = UDim2.fromOffset(11, 11)
+		ic.BackgroundTransparency = 1
+		ic.Image = iconId or ""
+		ic.ImageColor3 = T.sub
+		ic.Visible = iconId ~= nil
+		ic.Parent = h
+		local lb = Instance.new("TextLabel")
+		lb.AnchorPoint = Vector2.new(0, 1)
+		lb.Position = UDim2.new(0, iconId and 16 or 0, 1, 0)
+		lb.Size = UDim2.new(1, iconId and -16 or 0, 1, 0)
+		lb.BackgroundTransparency = 1
+		lb.Font = Enum.Font.GothamBold
+		lb.TextSize = 10
+		lb.TextColor3 = T.sub
+		lb.TextXAlignment = Enum.TextXAlignment.Left
+		lb.TextYAlignment = Enum.TextYAlignment.Bottom
+		lb.Text = string.upper(txt)
+		lb.Parent = h
 	end
 
 	local function addCheck(colv, key, label, onChange)
@@ -725,7 +766,7 @@ local function buildMenu()
 		end)
 	end
 
-	local function addButton(colv, label, onClick)
+	local function addButton(colv, label, onClick, iconId)
 		local b = Instance.new("TextButton")
 		b.Size = UDim2.new(1, 0, 0, 32)
 		b.LayoutOrder = nextOrd(colv)
@@ -737,6 +778,17 @@ local function buildMenu()
 		b.Text = label
 		b.Parent = colv
 		corner(b, 6)
+		if iconId then
+			b.Text = "    " .. label
+			local ic = Instance.new("ImageLabel")
+			ic.AnchorPoint = Vector2.new(0, 0.5)
+			ic.Position = UDim2.new(0, 12, 0.5, 0)
+			ic.Size = UDim2.fromOffset(14, 14)
+			ic.BackgroundTransparency = 1
+			ic.Image = iconId
+			ic.ImageColor3 = Color3.fromRGB(8, 14, 20)
+			ic.Parent = b
+		end
 		b.Activated:Connect(function()
 			pcall(onClick)
 		end)
@@ -888,19 +940,19 @@ local function buildMenu()
 	end
 
 	-- build tabs + pages -----------------------------------------------
-	addTab("FISHING", "rbxassetid://9080411921")
-	addTab("PLAYER", "rbxassetid://9080411832")
-	addTab("SETTINGS", "rbxassetid://9080412063")
+	addTab("FISHING", ICONS.fishing)
+	addTab("PLAYER", ICONS.player)
+	addTab("SETTINGS", ICONS.settings)
 
 	local _, fL, fR = makePage("FISHING")
-	addHeader(fL, "Auto fish", true)
+	addHeader(fL, "Auto fish", true, ICONS.fish)
 	addCheck(fL, "AutoFish", "Auto fish")
 	addCheck(fL, "AutoReel", "Auto reel only")
 	addCheck(fL, "AutoDismiss", "Auto dismiss catches")
-	addHeader(fL, "Timing")
+	addHeader(fL, "Timing", false, ICONS.bolt)
 	addSlider(fL, "CastPower", "Cast power", 0.1, 2.0, 0.05, "s")
 	addSlider(fL, "ReelDelay", "Reel delay", 0.03, 0.3, 0.01, "s")
-	addHeader(fR, "Sell", true)
+	addHeader(fR, "Sell", true, ICONS.sell)
 	addCheck(fR, "AutoSell", "Auto sell bucket", function(on)
 		setAutoSell(on)
 	end)
@@ -915,22 +967,22 @@ local function buildMenu()
 	addButton(fR, "Sell bucket now", function()
 		sellNow()
 		uiNotify("sell request sent")
-	end)
+	end, ICONS.sell)
 
 	local _, pL, pR = makePage("PLAYER")
-	addHeader(pL, "Movement", true)
+	addHeader(pL, "Movement", true, ICONS.run)
 	addCheck(pL, "WalkSpeedOn", "Walk speed")
 	addSlider(pL, "WalkSpeed", "Speed", 16, 150, 2)
 	addCheck(pL, "JumpOn", "Jump power")
 	addSlider(pL, "JumpPower", "Jump", 50, 250, 5)
 	addCheck(pL, "InfJump", "Infinite jump")
-	addHeader(pR, "Noclip / fly", true)
+	addHeader(pR, "Noclip / fly", true, ICONS.bolt)
 	addCheck(pR, "Noclip", "Noclip", function(on)
 		setNoclip(on)
 	end)
 	addCheck(pR, "Fly", "Fly (WASD / Space / Shift)")
 	addSlider(pR, "FlySpeed", "Fly speed", 20, 250, 5)
-	addHeader(pR, "Teleport")
+	addHeader(pR, "Teleport", false, ICONS.dock)
 	addButton(pR, "To my dock", function()
 		local plot = findMyPlot()
 		local r = hrp()
@@ -940,10 +992,10 @@ local function buildMenu()
 		else
 			uiNotify("dock not found — move closer")
 		end
-	end)
+	end, ICONS.dock)
 
 	local _, sL, sR = makePage("SETTINGS")
-	addHeader(sL, "Interface", true)
+	addHeader(sL, "Interface", true, ICONS.settings)
 	addButton(sL, "Accent: " .. (CFG.Theme == "turquoise" and "Turquoise" or "Blue"), function()
 		CFG.Theme = (CFG.Theme == "turquoise") and "eulen" or "turquoise"
 		saveConfig()
@@ -953,15 +1005,15 @@ local function buildMenu()
 		saveConfig()
 		uiNotify("config saved")
 	end)
-	addHeader(sL, "Menu")
+	addHeader(sL, "Menu", false, ICONS.settings)
 	addText(sL, "Toggle menu: Right Ctrl")
 	addText(sL, "Drag the title bar to move")
-	addHeader(sR, "Status", true)
+	addHeader(sR, "Status", true, ICONS.bolt)
 	local remoteLine = addText(sR, "")
 	remoteLine.Text = "remotes: " .. ((ActionRemote and RequestRemote) and "linked" or "MISSING")
 	remoteLine.TextColor3 = (ActionRemote and RequestRemote) and T.sub or Color3.fromRGB(230, 120, 120)
 	local plotLine = addText(sR, "plot: --")
-	addText(sR, "build: b0003")
+	addText(sR, "build: b0004")
 
 	selectTab("FISHING")
 
