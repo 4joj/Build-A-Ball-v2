@@ -1378,7 +1378,8 @@ local function altarStep()
 		stats.status = "altar: need Mutagen (have " .. tostring(bal) .. ") - farm the Depths"
 		return
 	end
-	local altar = findNamed("MutagenAltar")
+	local inst = Workspace:FindFirstChild("MutagenAltar", true)
+	local altar = inst and (inst:IsA("BasePart") and inst or inst:FindFirstChildWhichIsA("BasePart", true))
 	if not altar then
 		stats.status = "altar: MutagenAltar not found"
 		return
@@ -2324,7 +2325,7 @@ local function buildMenu()
 		Size = UDim2.fromOffset(200, 18),
 		ZIndex = 3,
 	})
-	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0533", 10, Enum.Font.GothamMedium, T.sub, {
+	label(topBar, "+1 Venom Evolution  ·  by 1xjo  ·  b0534", 10, Enum.Font.GothamMedium, T.sub, {
 		Position = UDim2.fromOffset(50, 26),
 		Size = UDim2.fromOffset(220, 12),
 		ZIndex = 3,
