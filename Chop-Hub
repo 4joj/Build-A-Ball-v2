@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0032
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0033
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -466,6 +466,7 @@ local function handleEntries(entries, currency, acc)
 			if inc > acc.best then
 				acc.best = inc
 				acc.bestName = tostring(entry.Name)
+				acc.bestRaw = entry
 			end
 			if ok then
 				local r = tryBuy(entry, currency, CFG.MaxPricePoints or 0)
@@ -835,6 +836,18 @@ local function startWorker(id)
 			if acc.best > 0 then
 				stats.lastSeen = string.format("%s %s/s", acc.bestName, formatCash(acc.best))
 			end
+			if acc.bestRaw then
+				-- raw fields of the best listing + the exact petIncome inputs, to diff against
+				-- what the game's own market row shows for the same pet
+				local e = acc.bestRaw
+				logLine(
+					"[PET] best raw:",
+					dumpT(e),
+					"· petIncome(" .. tostring(e.Tier) .. ", " .. tostring(e.Mutation) .. ", " .. tostring(e.Giant) .. ", " .. tostring(e.Name) .. ")",
+					"=",
+					string.format("%.4g", acc.best)
+				)
+			end
 			if CFG.ScanInterval > 0 then
 				task.wait(CFG.ScanInterval)
 			else
@@ -1177,7 +1190,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0032"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0033"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1341,7 +1354,7 @@ local function buildMenu()
 		row.Parent = colv
 		local lbl = Instance.new("TextLabel")
 		lbl.BackgroundTransparency = 1
-		lbl.Size = UDim2.new(1, editable and -92 or -116, 0, 18)
+		lbl.Size = UDim2.new(1, editable and -92 or -76, 0, 18)
 		lbl.TextTruncate = Enum.TextTruncate.AtEnd
 		lbl.Position = UDim2.fromOffset(0, 2)
 		lbl.Font = Enum.Font.Gotham
@@ -1373,8 +1386,8 @@ local function buildMenu()
 			vpad.Parent = val
 		else
 			val = Instance.new("TextLabel")
-			val.Size = UDim2.fromOffset(112, 18)
-			val.Position = UDim2.new(1, -112, 0, 2)
+			val.Size = UDim2.fromOffset(72, 18)
+			val.Position = UDim2.new(1, -72, 0, 2)
 			val.BackgroundTransparency = 1
 			val.Font = Enum.Font.GothamBold
 			val.TextSize = 12
@@ -1886,7 +1899,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0032")
+	addText(cR, "build: b0033")
 
 	selectTab("MARKET")
 
