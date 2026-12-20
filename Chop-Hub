@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0014
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0015
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -161,14 +161,14 @@ local CFG = {
 	IncludeCosmic = false, -- also accept Cosmic (the tier above Celestial), when CelestialOnly
 	MinIncomeExp = 20, -- min pet income as a power of 10 (/sec). 12 = 1 T, 15 = 1 Qa, 18 = 1 Qi, 21 = 1 Sx, 23 = 100 Sx
 	MaxPricePoints = 100, -- spend cap in playtime Points (0 = no cap). Points are scarce, small numbers.
+	AutoBuyMelon = false, -- Fruit tab of the market: buy Zero-G Melon listings
+	MelonMaxPoints = 100, -- spend cap per melon, in Points
 	ScanInterval = 0, -- pause between sweeps per scanner (0 = back-to-back)
 
 	AutoChop = false,
 	AutoEquipAxe = true,
 	ChopRadius = 300, -- only chase trees within this many studs
 	AutoFreeGift = true,
-	AutoMelon = false, -- grab Zero-G Melon off the lobby fruit conveyor
-	MelonReturn = true, -- go back to where you were after a grab
 
 	Theme = "eulen",
 	HideKey = Enum.KeyCode.RightControl,
@@ -213,6 +213,8 @@ local stats = {
 	bought = 0,
 	lastBuy = "none yet",
 	lastSeen = "--",
+	melons = 0,
+	melonLow = "--",
 	rate = 0,
 	boughtAt = 0,
 }
@@ -262,12 +264,18 @@ local function qualifies(entry)
 	return true, inc
 end
 
-local function tryBuy(entry, currency)
+-- market "Fruit" tab: kind "Fruit", tier = the fruit's name (MarketMenu u20.tier.Fruit)
+local MELON = "Zero-G Melon"
+
+local function marketActive()
+	return CFG.AutoBuy or CFG.AutoBuyMelon
+end
+
+local function tryBuy(entry, currency, cap)
 	local price = entry.Price
 	if typeof(price) ~= "number" or price ~= price then
 		price = 0
 	end
-	local cap = CFG.MaxPricePoints or 0
 	if cap > 0 and price > cap then
 		return "overCap"
 	end
@@ -287,23 +295,43 @@ local function tryBuy(entry, currency)
 	end
 	if code == "Bought" or code == "Inbox" or code == "Refunded" then
 		stats.bought = stats.bought + 1
-		stats.lastBuy = string.format("%s (%s) %s/s", tostring(entry.Name), tostring(entry.Tier), formatCash(entryIncome(entry)))
+		if entry.Name == MELON then
+			stats.melons = stats.melons + 1
+			stats.lastBuy = string.format("%s for %s P", MELON, tostring(price))
+		else
+			stats.lastBuy = string.format("%s (%s) %s/s", tostring(entry.Name), tostring(entry.Tier), formatCash(entryIncome(entry)))
+		end
 		return "bought"
 	end
 	return code
 end
 
-local function handleEntries(entries, currency, acc)
+local function handleEntries(entries, currency, acc, kind)
 	for _, entry in ipairs(entries) do
 		if type(entry) == "table" and entry.Id and not entry.Mine and not tried[entry.Id] then
 			acc.seen = acc.seen + 1
-			local ok, inc = qualifies(entry)
-			if inc > acc.best then
-				acc.best = inc
-				acc.bestName = tostring(entry.Name)
+			local ok, cap
+			if kind == "Fruit" then
+				ok = CFG.AutoBuyMelon and (entry.Name == MELON or entry.Tier == MELON)
+				cap = CFG.MelonMaxPoints or 0
+				if entry.Name == MELON or entry.Tier == MELON then
+					local p = tonumber(entry.Price)
+					if p and (acc.melonLow == nil or p < acc.melonLow) then
+						acc.melonLow = p
+					end
+				end
+			else
+				local inc
+				ok, inc = qualifies(entry)
+				ok = ok and CFG.AutoBuy
+				cap = CFG.MaxPricePoints or 0
+				if inc > acc.best then
+					acc.best = inc
+					acc.bestName = tostring(entry.Name)
+				end
 			end
 			if ok then
-				local r = tryBuy(entry, currency)
+				local r = tryBuy(entry, currency, cap)
 				if r == "bought" then
 					stats.status = "bought " .. tostring(entry.Name)
 					stats.boughtAt = os.clock()
@@ -316,23 +344,33 @@ end
 -- one pass over the market. page 1 first (tells us page count), then every other
 -- page requested at the same time instead of one after another.
 local function sweep()
-	local acc = { seen = 0, best = 0, bestName = "--" }
-	for _, currency in ipairs(currenciesToScan()) do
+	local acc = { seen = 0, best = 0, bestName = "--", melonLow = nil }
+	local jobs = {}
+	if CFG.AutoBuy then
 		for _, tier in ipairs(tiersToScan()) do
-			if not (running and CFG.AutoBuy) then
+			table.insert(jobs, { "Pet", tier })
+		end
+	end
+	if CFG.AutoBuyMelon then
+		table.insert(jobs, { "Fruit", MELON })
+	end
+	for _, currency in ipairs(currenciesToScan()) do
+		for _, job in ipairs(jobs) do
+			local kind, tier = job[1], job[2]
+			if not (running and marketActive()) then
 				return acc
 			end
-			local res = marketList("Pet", currency, tier, 1)
+			local res = marketList(kind, currency, tier, 1)
 			if res and res.ok and type(res.entries) == "table" then
-				handleEntries(res.entries, currency, acc)
+				handleEntries(res.entries, currency, acc, kind)
 				local pages = math.min((type(res.pages) == "number" and res.pages) or 1, 50)
 				if pages > 1 then
 					local left = pages - 1
 					for pg = 2, pages do
 						task.spawn(function()
-							local r2 = marketList("Pet", currency, tier, pg)
+							local r2 = marketList(kind, currency, tier, pg)
 							if r2 and r2.ok and type(r2.entries) == "table" then
-								handleEntries(r2.entries, currency, acc)
+								handleEntries(r2.entries, currency, acc, kind)
 							end
 							left = left - 1
 						end)
@@ -357,12 +395,15 @@ local function startWorker(id)
 	workersOn[id] = true
 	task.spawn(function()
 		task.wait((id - 1) * 0.07) -- stagger so scanners don't all hit at once
-		while running and CFG.AutoBuy and marketReady() and id <= 1 do
+		while running and marketActive() and marketReady() and id <= 1 do
 			local acc = sweep()
 			sweeps = sweeps + 1
 			stats.scanned = acc.seen
 			if acc.best > 0 then
 				stats.lastSeen = string.format("%s %s/s", acc.bestName, formatCash(acc.best))
+			end
+			if CFG.AutoBuyMelon then
+				stats.melonLow = acc.melonLow and (tostring(acc.melonLow) .. " P") or "none listed"
 			end
 			if CFG.ScanInterval > 0 then
 				task.wait(CFG.ScanInterval)
@@ -379,7 +420,7 @@ task.spawn(function()
 	local windowStart, windowSweeps = os.clock(), 0
 	while running do
 		task.wait(0.25)
-		if not CFG.AutoBuy then
+		if not marketActive() then
 			stats.status = "paused"
 			stats.rate = 0
 		elseif not marketReady() then
@@ -412,7 +453,7 @@ task.spawn(function()
 end)
 
 -- ============================ farm ============================
-local farm = { chop = "off", gift = "--", melon = "off", melons = 0, busy = false }
+local farm = { chop = "off", gift = "--" }
 
 local function equipAxe(char)
 	local hum = char:FindFirstChildOfClass("Humanoid")
@@ -469,9 +510,7 @@ end
 task.spawn(function()
 	while running do
 		task.wait(0.36) -- just over Trees.HitCooldown (0.35)
-		if farm.busy then
-			farm.chop = "paused (grabbing fruit)"
-		elseif not CFG.AutoChop then
+		if not CFG.AutoChop then
 			farm.chop = "off"
 		elseif not TreeChopRemote then
 			farm.chop = "TreeChop remote not found"
@@ -524,141 +563,6 @@ task.spawn(function()
 			end
 		end
 		task.wait(30)
-	end
-end)
-
--- ============================ fruit conveyor ============================
--- workspace.Lobby.FruitConveyor.Fruits holds the fruits riding the belt. Each one is
--- a Model named after its fruit ("Zero-G Melon"), carrying a ProximityPrompt you hold
--- to buy (Config.Conveyor: BuyDistance 10, BuyHoldSeconds 0.6). Position on the belt
--- is PathStart + dir * Speed * (serverNow - StartTime), same math FruitConveyorClient uses.
-local FRUIT_WANT = { ["Zero-G Melon"] = "AutoMelon" }
-
-local function conveyorFruits()
-	local lobby = workspace:FindFirstChild("Lobby")
-	local conv = lobby and lobby:FindFirstChild("FruitConveyor")
-	return conv and conv:FindFirstChild("Fruits")
-end
-
-local function fruitPrompt(model)
-	for _, d in ipairs(model:GetDescendants()) do
-		if d:IsA("ProximityPrompt") then
-			return d
-		end
-	end
-	return nil
-end
-
-local function fruitNameOf(model, prompt)
-	if FRUIT_WANT[model.Name] then
-		return model.Name
-	end
-	if prompt and FRUIT_WANT[prompt.ObjectText] then
-		return prompt.ObjectText
-	end
-	return nil
-end
-
-local function beltPos(model)
-	local a, b = model:GetAttribute("PathStart"), model:GetAttribute("PathEnd")
-	local spd, t0 = model:GetAttribute("Speed"), model:GetAttribute("StartTime")
-	if typeof(a) == "Vector3" and typeof(b) == "Vector3" and type(spd) == "number" and type(t0) == "number" then
-		local len = (b - a).Magnitude
-		if len > 0 then
-			local d = math.clamp(spd * (workspace:GetServerTimeNow() - t0), 0, len)
-			return a + (b - a).Unit * d
-		end
-	end
-	return model:GetPivot().Position
-end
-
-local grabbed = setmetatable({}, { __mode = "k" })
-
-local function grabFruit(model, prompt, name)
-	local char = LocalPlayer.Character
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not root then
-		return
-	end
-	grabbed[model] = true
-	farm.busy = true
-	farm.melon = "grabbing " .. name
-	local home = root.CFrame
-	local hold = math.max(prompt.HoldDuration, 0)
-	local stop = false
-	-- stick to the fruit while it rides the belt, inside BuyDistance
-	task.spawn(function()
-		while not stop and model.Parent and root.Parent do
-			root.CFrame = CFrame.new(beltPos(model) + Vector3.new(0, 3, 0))
-			root.AssemblyLinearVelocity = Vector3.zero
-			RunService.Heartbeat:Wait()
-		end
-	end)
-	task.wait(0.15)
-	if typeof(fireproximityprompt) == "function" then
-		pcall(fireproximityprompt, prompt)
-		task.wait(hold + 0.25)
-	else
-		pcall(function()
-			prompt:InputHoldBegin()
-		end)
-		task.wait(hold + 0.1)
-		pcall(function()
-			prompt:InputHoldEnd()
-		end)
-		task.wait(0.25)
-	end
-	-- a bought fruit leaves the belt; give the server a beat to remove it
-	local t = os.clock()
-	while model.Parent and os.clock() - t < 1 do
-		task.wait(0.05)
-	end
-	stop = true
-	if not model.Parent then
-		farm.melons = farm.melons + 1
-		farm.melon = "got " .. name .. " (" .. farm.melons .. ")"
-	else
-		farm.melon = "no sale on " .. name .. " (cash? reach?)"
-	end
-	if CFG.MelonReturn and root.Parent then
-		root.CFrame = home
-	end
-	farm.busy = false
-end
-
-task.spawn(function()
-	while running do
-		task.wait(0.1)
-		local any = false
-		for _, key in pairs(FRUIT_WANT) do
-			if CFG[key] then
-				any = true
-			end
-		end
-		if not any then
-			farm.melon = "off"
-		else
-			local fruits = conveyorFruits()
-			if not fruits then
-				farm.melon = "conveyor not loaded (go to lobby)"
-			elseif not farm.busy then
-				local found = false
-				for _, model in ipairs(fruits:GetChildren()) do
-					if model:IsA("Model") and not grabbed[model] then
-						local prompt = fruitPrompt(model)
-						local name = fruitNameOf(model, prompt)
-						if name and prompt and CFG[FRUIT_WANT[name]] then
-							found = true
-							grabFruit(model, prompt, name)
-							break
-						end
-					end
-				end
-				if not found and not string.find(farm.melon, "^got") and not string.find(farm.melon, "^no sale") then
-					farm.melon = "watching belt"
-				end
-			end
-		end
 	end
 end)
 
@@ -790,7 +694,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0014"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0015"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1252,6 +1156,10 @@ local function buildMenu()
 	-- spend cap in playtime Points. Points are scarce (small numbers), so this is a
 	-- plain linear slider 1..10000, with a typable value box kept in sync.
 	addSlider(mL, "MaxPricePoints", "Max price", 1, 10000, 1, " P", nil, nil, true)
+	addHeader(mL, "Fruit — Zero-G Melon")
+	addCheck(mL, "AutoBuyMelon", "Auto buy Zero-G Melon")
+	addSlider(mL, "MelonMaxPoints", "Melon max", 1, 10000, 1, " P", nil, nil, true)
+	addHeader(mL, "Speed")
 	addSlider(mL, "ScanInterval", "Scan delay", 0, 5, 0.05, "s", nil, function(v)
 		if v <= 0 then
 			return "none"
@@ -1264,12 +1172,13 @@ local function buildMenu()
 	local boughtLine = addText(mR, "bought: 0")
 	local lastLine = addText(mR, "last: none yet")
 	local bestLine = addText(mR, "best seen: --")
+	local melonLine = addText(mR, "melons: 0 · cheapest: --")
 	addHeader(mR, "Wallet")
 	local ptsLine = addText(mR, "points: --")
 	local cashLine = addText(mR, "cash: --")
 	addButton(mR, "Scan now", function()
-		if not CFG.AutoBuy then
-			uiNotify("turn Auto buy on first")
+		if not marketActive() then
+			uiNotify("turn an auto buy on first")
 		else
 			uiNotify("scanning the market")
 		end
@@ -1282,13 +1191,9 @@ local function buildMenu()
 	addSlider(fL, "ChopRadius", "Search radius", 25, 2000, 25, " studs")
 	addHeader(fL, "Gifts")
 	addCheck(fL, "AutoFreeGift", "Auto claim free gift")
-	addHeader(fL, "Fruit conveyor")
-	addCheck(fL, "AutoMelon", "Auto buy Zero-G Melon")
-	addCheck(fL, "MelonReturn", "Return after grab")
 	addHeader(fR, "Status", true)
 	local chopLine = addText(fR, "chop: off")
 	local giftLine = addText(fR, "gift: --")
-	local melonLine = addText(fR, "melon: off")
 	addText(fR, "radius limits it to your zone —")
 	addText(fR, "keep it small to stay put")
 
@@ -1312,7 +1217,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0014")
+	addText(cR, "build: b0015")
 
 	selectTab("MARKET")
 
@@ -1364,10 +1269,10 @@ local function buildMenu()
 			boughtLine.Text = "bought: " .. tostring(stats.bought)
 			lastLine.Text = "last: " .. tostring(stats.lastBuy)
 			bestLine.Text = "best seen: " .. tostring(stats.lastSeen)
+			melonLine.Text = "melons: " .. tostring(stats.melons) .. " · cheapest: " .. tostring(stats.melonLow)
 			cashLine.Text = "cash: " .. formatCash(have("Cash"))
 			chopLine.Text = "chop: " .. tostring(farm.chop)
 			giftLine.Text = "gift: " .. tostring(farm.gift)
-			melonLine.Text = "melon: " .. tostring(farm.melon)
 			ptsLine.Text = "points: " .. formatCash(have("Points"))
 		end
 	end)
