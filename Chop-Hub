@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0018
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0020
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -111,19 +111,41 @@ local function callCap()
 	end
 	return 5
 end
+-- Reads (list / groups) have their own, much tighter server limit:
+-- Market.ReadEvery = 2 (one read per 2s sustained), Market.ReadBurst = 5. Blow
+-- through it and EVERY market call (buys, and your own clicks) answers "Busy" /
+-- "Wait a moment". Listings only refresh about every ReadEvery anyway.
+local function readRule()
+	local m = SharedCfg and SharedCfg.Market
+	local every = (m and type(m.ReadEvery) == "number" and m.ReadEvery > 0) and m.ReadEvery or 2
+	local burst = (m and type(m.ReadBurst) == "number" and m.ReadBurst >= 1) and m.ReadBurst or 5
+	-- run slightly under: 10% slower and one short of the burst, keeps a buy/click always free
+	return 1 / (every * 1.1), math.max(burst - 1, 1)
+end
 local bucket = { tokens = 0, at = os.clock(), calls = 0 }
+local reads = { tokens = 0, at = os.clock() }
 local function takeToken(isBuy)
 	local rate = callCap()
+	local rRate, rBurst = readRule()
 	while running do
 		local now = os.clock()
 		bucket.tokens = math.min(rate, bucket.tokens + (now - bucket.at) * rate)
 		bucket.at = now
-		if bucket.tokens >= (isBuy and 1 or 2) then
+		reads.tokens = math.min(rBurst, reads.tokens + (now - reads.at) * rRate)
+		reads.at = now
+		if isBuy then
+			if bucket.tokens >= 1 then
+				bucket.tokens = bucket.tokens - 1
+				bucket.calls = bucket.calls + 1
+				return true
+			end
+		elseif bucket.tokens >= 2 and reads.tokens >= 1 then
 			bucket.tokens = bucket.tokens - 1
+			reads.tokens = reads.tokens - 1
 			bucket.calls = bucket.calls + 1
 			return true
 		end
-		task.wait(0.02)
+		task.wait(0.05)
 	end
 	return false
 end
@@ -289,7 +311,7 @@ local FRUITS = {
 	{ name = "Zero-G Melon", on = "AutoBuyMelon", cap = "MelonMaxPoints", short = "melon" },
 }
 for _, fr in ipairs(FRUITS) do
-	stats.fruit[fr.name] = { got = 0, low = "--" }
+	stats.fruit[fr.name] = { got = 0, low = "--", last = "--" }
 end
 
 local function anyFruitOn()
@@ -366,8 +388,10 @@ local function fruitPass(fr)
 			break
 		end
 		local res = marketCall(false, "groups", "Fruit", currency, fr.name, true)
-		if res and res.code == "Later" then
-			stats.listErr = "Later"
+		if res == nil then
+			stats.fruit[fr.name].last = "groups: no answer"
+		elseif res.code == "Later" then
+			stats.fruit[fr.name].last = "groups: Later"
 		elseif res and res.ok and type(res.groups) == "table" then
 			for _, g in ipairs(res.groups) do
 				if type(g) == "table" and g.Key ~= nil then
@@ -376,18 +400,23 @@ local function fruitPass(fr)
 					if glow and avail > 0 and (low == nil or glow < low) then
 						low = glow
 					end
+					if glow and avail > 0 and glow <= cap and glow > have(currency) then
+						stats.fruit[fr.name].last = "need more points"
+					end
 					local tries = 0
 					while CFG[fr.on] and avail > 0 and glow and glow <= cap and glow <= have(currency) and tries < 25 do
 						tries = tries + 1
 						local r, code
 						for _ = 1, 4 do
-							r = marketCall(true, "buyCheapest", "Fruit", currency, fr.name, g.Key, cap)
+							-- same as MarketGroups.buyGroup: pass the stack price we saw, not our cap
+							r = marketCall(true, "buyCheapest", "Fruit", currency, fr.name, g.Key, glow)
 							code = r and r.code or "nil"
 							if code ~= "Busy" then
 								break
 							end
 							task.wait(0.25)
 						end
+						stats.fruit[fr.name].last = "buy: " .. tostring(code)
 						if code == "Bought" or code == "Inbox" then
 							avail = avail - 1
 							local st = stats.fruit[fr.name]
@@ -404,8 +433,8 @@ local function fruitPass(fr)
 					end
 				end
 			end
-		elseif res and res.code then
-			stats.listErr = tostring(res.code)
+		else
+			stats.fruit[fr.name].last = "groups: " .. tostring(res.code or "not ok")
 		end
 	end
 	stats.fruit[fr.name].low = low and (tostring(low) .. " P") or "none listed"
@@ -511,7 +540,7 @@ task.spawn(function()
 				windowStart, windowSweeps = now, bucket.calls
 			end
 			if now - stats.boughtAt >= 3 then
-				stats.status = string.format("watching — %.1f calls/s (cap %d)", stats.rate or 0, callCap())
+				stats.status = string.format("watching — %.2f calls/s (reads capped ~1 per %.1fs)", stats.rate or 0, 1 / (select(1, readRule())))
 				if stats.listErr then
 					stats.status = stats.status .. " · list: " .. stats.listErr
 					stats.listErr = nil
@@ -763,7 +792,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0018"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0020"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1244,7 +1273,9 @@ local function buildMenu()
 	local lastLine = addText(mR, "last: none yet")
 	local bestLine = addText(mR, "best seen: --")
 	local berryLine = addText(mR, "berry: --")
+	local berryLast = addText(mR, "   --")
 	local melonLine = addText(mR, "melon: --")
+	local melonLast = addText(mR, "   --")
 	addHeader(mR, "Wallet")
 	local ptsLine = addText(mR, "points: --")
 	local cashLine = addText(mR, "cash: --")
@@ -1289,7 +1320,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0018")
+	addText(cR, "build: b0020")
 
 	selectTab("MARKET")
 
@@ -1342,8 +1373,10 @@ local function buildMenu()
 			lastLine.Text = "last: " .. tostring(stats.lastBuy)
 			bestLine.Text = "best seen: " .. tostring(stats.lastSeen)
 			local sb, sm = stats.fruit["Quantum Berry"], stats.fruit["Zero-G Melon"]
-			berryLine.Text = string.format("berry: buy ≤%d P · now %s · got %d", CFG.BerryMaxPoints or 0, tostring(sb.low), sb.got)
-			melonLine.Text = string.format("melon: buy ≤%d P · now %s · got %d", CFG.MelonMaxPoints or 0, tostring(sm.low), sm.got)
+			berryLine.Text = string.format("berry ≤%d · now %s · got %d", CFG.BerryMaxPoints or 0, tostring(sb.low), sb.got)
+			berryLast.Text = "   " .. tostring(sb.last)
+			melonLine.Text = string.format("melon ≤%d · now %s · got %d", CFG.MelonMaxPoints or 0, tostring(sm.low), sm.got)
+			melonLast.Text = "   " .. tostring(sm.last)
 			cashLine.Text = "cash: " .. formatCash(have("Cash"))
 			chopLine.Text = "chop: " .. tostring(farm.chop)
 			giftLine.Text = "gift: " .. tostring(farm.gift)
