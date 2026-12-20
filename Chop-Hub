@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0013
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0014
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -167,6 +167,8 @@ local CFG = {
 	AutoEquipAxe = true,
 	ChopRadius = 300, -- only chase trees within this many studs
 	AutoFreeGift = true,
+	AutoMelon = false, -- grab Zero-G Melon off the lobby fruit conveyor
+	MelonReturn = true, -- go back to where you were after a grab
 
 	Theme = "eulen",
 	HideKey = Enum.KeyCode.RightControl,
@@ -410,7 +412,7 @@ task.spawn(function()
 end)
 
 -- ============================ farm ============================
-local farm = { chop = "off", gift = "--" }
+local farm = { chop = "off", gift = "--", melon = "off", melons = 0, busy = false }
 
 local function equipAxe(char)
 	local hum = char:FindFirstChildOfClass("Humanoid")
@@ -467,7 +469,9 @@ end
 task.spawn(function()
 	while running do
 		task.wait(0.36) -- just over Trees.HitCooldown (0.35)
-		if not CFG.AutoChop then
+		if farm.busy then
+			farm.chop = "paused (grabbing fruit)"
+		elseif not CFG.AutoChop then
 			farm.chop = "off"
 		elseif not TreeChopRemote then
 			farm.chop = "TreeChop remote not found"
@@ -520,6 +524,141 @@ task.spawn(function()
 			end
 		end
 		task.wait(30)
+	end
+end)
+
+-- ============================ fruit conveyor ============================
+-- workspace.Lobby.FruitConveyor.Fruits holds the fruits riding the belt. Each one is
+-- a Model named after its fruit ("Zero-G Melon"), carrying a ProximityPrompt you hold
+-- to buy (Config.Conveyor: BuyDistance 10, BuyHoldSeconds 0.6). Position on the belt
+-- is PathStart + dir * Speed * (serverNow - StartTime), same math FruitConveyorClient uses.
+local FRUIT_WANT = { ["Zero-G Melon"] = "AutoMelon" }
+
+local function conveyorFruits()
+	local lobby = workspace:FindFirstChild("Lobby")
+	local conv = lobby and lobby:FindFirstChild("FruitConveyor")
+	return conv and conv:FindFirstChild("Fruits")
+end
+
+local function fruitPrompt(model)
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("ProximityPrompt") then
+			return d
+		end
+	end
+	return nil
+end
+
+local function fruitNameOf(model, prompt)
+	if FRUIT_WANT[model.Name] then
+		return model.Name
+	end
+	if prompt and FRUIT_WANT[prompt.ObjectText] then
+		return prompt.ObjectText
+	end
+	return nil
+end
+
+local function beltPos(model)
+	local a, b = model:GetAttribute("PathStart"), model:GetAttribute("PathEnd")
+	local spd, t0 = model:GetAttribute("Speed"), model:GetAttribute("StartTime")
+	if typeof(a) == "Vector3" and typeof(b) == "Vector3" and type(spd) == "number" and type(t0) == "number" then
+		local len = (b - a).Magnitude
+		if len > 0 then
+			local d = math.clamp(spd * (workspace:GetServerTimeNow() - t0), 0, len)
+			return a + (b - a).Unit * d
+		end
+	end
+	return model:GetPivot().Position
+end
+
+local grabbed = setmetatable({}, { __mode = "k" })
+
+local function grabFruit(model, prompt, name)
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return
+	end
+	grabbed[model] = true
+	farm.busy = true
+	farm.melon = "grabbing " .. name
+	local home = root.CFrame
+	local hold = math.max(prompt.HoldDuration, 0)
+	local stop = false
+	-- stick to the fruit while it rides the belt, inside BuyDistance
+	task.spawn(function()
+		while not stop and model.Parent and root.Parent do
+			root.CFrame = CFrame.new(beltPos(model) + Vector3.new(0, 3, 0))
+			root.AssemblyLinearVelocity = Vector3.zero
+			RunService.Heartbeat:Wait()
+		end
+	end)
+	task.wait(0.15)
+	if typeof(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt)
+		task.wait(hold + 0.25)
+	else
+		pcall(function()
+			prompt:InputHoldBegin()
+		end)
+		task.wait(hold + 0.1)
+		pcall(function()
+			prompt:InputHoldEnd()
+		end)
+		task.wait(0.25)
+	end
+	-- a bought fruit leaves the belt; give the server a beat to remove it
+	local t = os.clock()
+	while model.Parent and os.clock() - t < 1 do
+		task.wait(0.05)
+	end
+	stop = true
+	if not model.Parent then
+		farm.melons = farm.melons + 1
+		farm.melon = "got " .. name .. " (" .. farm.melons .. ")"
+	else
+		farm.melon = "no sale on " .. name .. " (cash? reach?)"
+	end
+	if CFG.MelonReturn and root.Parent then
+		root.CFrame = home
+	end
+	farm.busy = false
+end
+
+task.spawn(function()
+	while running do
+		task.wait(0.1)
+		local any = false
+		for _, key in pairs(FRUIT_WANT) do
+			if CFG[key] then
+				any = true
+			end
+		end
+		if not any then
+			farm.melon = "off"
+		else
+			local fruits = conveyorFruits()
+			if not fruits then
+				farm.melon = "conveyor not loaded (go to lobby)"
+			elseif not farm.busy then
+				local found = false
+				for _, model in ipairs(fruits:GetChildren()) do
+					if model:IsA("Model") and not grabbed[model] then
+						local prompt = fruitPrompt(model)
+						local name = fruitNameOf(model, prompt)
+						if name and prompt and CFG[FRUIT_WANT[name]] then
+							found = true
+							grabFruit(model, prompt, name)
+							break
+						end
+					end
+				end
+				if not found and not string.find(farm.melon, "^got") and not string.find(farm.melon, "^no sale") then
+					farm.melon = "watching belt"
+				end
+			end
+		end
 	end
 end)
 
@@ -651,7 +790,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0013"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0014"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1143,9 +1282,13 @@ local function buildMenu()
 	addSlider(fL, "ChopRadius", "Search radius", 25, 2000, 25, " studs")
 	addHeader(fL, "Gifts")
 	addCheck(fL, "AutoFreeGift", "Auto claim free gift")
+	addHeader(fL, "Fruit conveyor")
+	addCheck(fL, "AutoMelon", "Auto buy Zero-G Melon")
+	addCheck(fL, "MelonReturn", "Return after grab")
 	addHeader(fR, "Status", true)
 	local chopLine = addText(fR, "chop: off")
 	local giftLine = addText(fR, "gift: --")
+	local melonLine = addText(fR, "melon: off")
 	addText(fR, "radius limits it to your zone —")
 	addText(fR, "keep it small to stay put")
 
@@ -1169,7 +1312,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0013")
+	addText(cR, "build: b0014")
 
 	selectTab("MARKET")
 
@@ -1224,6 +1367,7 @@ local function buildMenu()
 			cashLine.Text = "cash: " .. formatCash(have("Cash"))
 			chopLine.Text = "chop: " .. tostring(farm.chop)
 			giftLine.Text = "gift: " .. tostring(farm.gift)
+			melonLine.Text = "melon: " .. tostring(farm.melon)
 			ptsLine.Text = "points: " .. formatCash(have("Points"))
 		end
 	end)
