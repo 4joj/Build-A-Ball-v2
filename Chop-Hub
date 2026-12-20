@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0001
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0002
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -116,7 +116,7 @@ local CFG = {
 	CelestialOnly = true,
 	UsePoints = true, -- also scan/buy listings priced in Points
 	MinQiPerSec = 10, -- buy only pets over this many qi/s
-	MaxPriceQi = 0, -- price cap in Qi (0 = no cap)
+	MaxPriceExp = 0, -- spend cap as a power of 10 (<=2 means no cap); real cap = 10^MaxPriceExp
 	ScanInterval = 3,
 
 	Theme = "eulen",
@@ -206,7 +206,8 @@ local function tryBuy(entry, currency)
 	if typeof(price) ~= "number" or price ~= price then
 		price = 0
 	end
-	if CFG.MaxPriceQi > 0 and price > CFG.MaxPriceQi * QI then
+	local capExp = CFG.MaxPriceExp or 0
+	if capExp > 2.001 and price > 10 ^ capExp then
 		return "overCap"
 	end
 	if price > have(currency) then
@@ -410,7 +411,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0001"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0002"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -565,7 +566,7 @@ local function buildMenu()
 		end)
 		return render
 	end
-	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange)
+	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange, fmtFn)
 		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, 0, 0, 46)
 		row.LayoutOrder = nextOrd(colv)
@@ -612,11 +613,11 @@ local function buildMenu()
 		knob.Parent = track
 		corner(knob, 6)
 		local function fmt(v)
+			if fmtFn then
+				return fmtFn(v)
+			end
 			if step < 1 then
 				return string.format("%.2f%s", v, suffix or "")
-			end
-			if v <= 0 and (suffix == " Qi" or suffix == "Qi") then
-				return "none"
 			end
 			return string.format("%d%s", math.floor(v + 0.5), suffix or "")
 		end
@@ -806,7 +807,14 @@ local function buildMenu()
 	addCheck(mL, "UsePoints", "Also buy Points listings")
 	addHeader(mL, "Filter")
 	addSlider(mL, "MinQiPerSec", "Min income", 1, 100, 1, " Qi/s")
-	addSlider(mL, "MaxPriceQi", "Max price", 0, 1000, 5, " Qi")
+	-- spend cap: slider picks a power of 10, shown in the game's own currency format.
+	-- far-left tick = no cap; otherwise buy only when price <= 10^exp.
+	addSlider(mL, "MaxPriceExp", "Max price", 2, 45, 0.25, "", nil, function(v)
+		if v <= 2.001 then
+			return "no cap"
+		end
+		return "under " .. formatCash(10 ^ v)
+	end)
 	addSlider(mL, "ScanInterval", "Scan every", 1, 10, 1, "s")
 
 	addHeader(mR, "Status", true)
@@ -844,7 +852,7 @@ local function buildMenu()
 	linkLine.Text = "market: " .. (marketReady() and "linked" or "MISSING")
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "qi = 10^18  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0001")
+	addText(cR, "build: b0002")
 
 	selectTab("MARKET")
 
