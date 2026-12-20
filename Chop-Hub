@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0022
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0023
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -210,9 +210,11 @@ local function marketList(kind, currency, tier, page)
 	if not marketReady() or not takeToken(false) then
 		return nil
 	end
+	local t0 = os.clock()
 	local ok, res = pcall(function()
 		return MarketRemote:InvokeServer("list", kind, currency, tier, page)
 	end)
+	logLine("READ", "list(" .. argStr(kind, currency, tier, page) .. ")", math.floor((os.clock() - t0) * 1000) .. "ms", "->", ok and dumpT(res) or ("threw: " .. tostring(res)))
 	if ok and type(res) == "table" then
 		return res
 	end
@@ -659,6 +661,45 @@ task.spawn(function()
 	end
 end)
 
+-- ============================ spy ============================
+-- Logs every Market call the GAME's own menu makes (args + reply), so we can diff
+-- them against ours. MarketMenu.ask does pcall(remote.InvokeServer, remote, ...),
+-- i.e. a direct call of the InvokeServer function, so we hook that function.
+local SPY = { on = false, hooked = false, old = nil }
+
+local function installSpy()
+	if SPY.hooked then
+		return true
+	end
+	if typeof(hookfunction) ~= "function" or not MarketRemote then
+		return false
+	end
+	local wrap = (typeof(newcclosure) == "function") and newcclosure or function(fn)
+		return fn
+	end
+	local isMe = (typeof(checkcaller) == "function") and checkcaller or function()
+		return false
+	end
+	local ok = pcall(function()
+		local original
+		original = hookfunction(
+			MarketRemote.InvokeServer,
+			wrap(function(self, ...)
+				if SPY.on and self == MarketRemote and not isMe() then
+					local args = { ... }
+					local res = table.pack(original(self, ...))
+					logLine("GAME", tostring(args[1]) .. "(" .. argStr(select(2, ...)) .. ")", "->", dumpT(res[1]))
+					return table.unpack(res, 1, res.n)
+				end
+				return original(self, ...)
+			end)
+		)
+		SPY.old = original
+	end)
+	SPY.hooked = ok
+	return ok
+end
+
 -- ============================ farm ============================
 local farm = { chop = "off", gift = "--" }
 
@@ -901,7 +942,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0022"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0023"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1443,7 +1484,7 @@ local function buildMenu()
 		end)
 		return b
 	end
-	logBtn("Copy log", 90, function()
+	logBtn("Copy log", 80, function()
 		if typeof(setclipboard) == "function" then
 			setclipboard(table.concat(LOGS.lines, "\n"))
 			uiNotify("log copied — paste it to me")
@@ -1451,19 +1492,33 @@ local function buildMenu()
 			uiNotify("no setclipboard — use File: ON")
 		end
 	end)
-	logBtn("Clear", 64, function()
+	logBtn("Clear", 56, function()
 		table.clear(LOGS.lines)
 		LOGS.dirty = true
 	end)
-	logBtn(LOGS.toFile and "File: ON" or "File: OFF", 84, function(b)
+	logBtn(LOGS.toFile and "File: ON" or "File: OFF", 76, function(b)
 		CFG.LogToFile = not CFG.LogToFile
 		LOGS.toFile = CFG.LogToFile
 		b.Text = LOGS.toFile and "File: ON" or "File: OFF"
 		saveConfig()
 		uiNotify(LOGS.toFile and ("logging to " .. LOG_FILE) or "file logging off")
 	end)
+	logBtn("Spy: OFF", 80, function(b)
+		if not SPY.on then
+			if not installSpy() then
+				uiNotify("executor can't hook (no hookfunction)")
+				return
+			end
+			SPY.on = true
+			logLine("spy ON — open the Market > Fruit tab now")
+		else
+			SPY.on = false
+			logLine("spy OFF")
+		end
+		b.Text = SPY.on and "Spy: ON" or "Spy: OFF"
+	end)
 	local autoScroll = true
-	logBtn("Follow: ON", 90, function(b)
+	logBtn("Follow: ON", 84, function(b)
 		autoScroll = not autoScroll
 		b.Text = autoScroll and "Follow: ON" or "Follow: OFF"
 	end)
@@ -1528,7 +1583,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0022")
+	addText(cR, "build: b0023")
 
 	selectTab("MARKET")
 
