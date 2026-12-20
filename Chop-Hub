@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0024
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0025
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -133,13 +133,22 @@ local function takeToken(isBuy)
 		bucket.at = now
 		reads.tokens = math.min(rBurst, reads.tokens + (now - reads.at) * rRate)
 		reads.at = now
-		if isBuy then
+		if isBuy == "hi" then
+			-- priority read (fruit stack refresh): needs 1 read token; normal reads need 2,
+			-- so pet browsing can never starve it
+			if bucket.tokens >= 2 and reads.tokens >= 1 then
+				bucket.tokens = bucket.tokens - 1
+				reads.tokens = reads.tokens - 1
+				bucket.calls = bucket.calls + 1
+				return true
+			end
+		elseif isBuy then
 			if bucket.tokens >= 1 then
 				bucket.tokens = bucket.tokens - 1
 				bucket.calls = bucket.calls + 1
 				return true
 			end
-		elseif bucket.tokens >= 2 and reads.tokens >= 1 then
+		elseif bucket.tokens >= 2 and reads.tokens >= 2 then
 			bucket.tokens = bucket.tokens - 1
 			reads.tokens = reads.tokens - 1
 			bucket.calls = bucket.calls + 1
@@ -245,7 +254,7 @@ local function marketCall(isBuy, action, ...)
 		return type(res) == "table" and res or nil
 	end
 	logLine(
-		isBuy and "BUY " or "READ",
+		(isBuy == true) and "BUY " or "READ",
 		action .. "(" .. argStr(...) .. ")",
 		ms .. "ms",
 		waited > 0.5 and string.format("(queued %.1fs)", waited) or "",
@@ -486,7 +495,7 @@ end
 
 local function refreshStacks(fr, currency)
 	local p = probe[fr.name]
-	local res = marketCall(false, "groups", "Fruit", currency, fr.name, true)
+	local res = marketCall("hi", "groups", "Fruit", currency, fr.name, true)
 	local st = stats.fruit[fr.name]
 	if not res then
 		st.last = "list: no answer (sniping known stacks)"
@@ -1011,7 +1020,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0024"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0025"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1654,7 +1663,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0024")
+	addText(cR, "build: b0025")
 
 	selectTab("MARKET")
 
