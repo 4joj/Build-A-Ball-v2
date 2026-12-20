@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0012
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0013
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -159,8 +159,8 @@ local CFG = {
 	AutoBuy = false,
 	CelestialOnly = true, -- restrict to top tier(s); off = any tier
 	IncludeCosmic = false, -- also accept Cosmic (the tier above Celestial), when CelestialOnly
-	MinIncomeExp = 15, -- min pet income as a power of 10 (/sec). 12 = 1 T, 15 = 1 Qa, 18 = 1 Qi, 21 = 1 Sx, 23 = 100 Sx
-	MaxPricePoints = 2500, -- spend cap in playtime Points (0 = no cap). Points are scarce, small numbers.
+	MinIncomeExp = 20, -- min pet income as a power of 10 (/sec). 12 = 1 T, 15 = 1 Qa, 18 = 1 Qi, 21 = 1 Sx, 23 = 100 Sx
+	MaxPricePoints = 100, -- spend cap in playtime Points (0 = no cap). Points are scarce, small numbers.
 	ScanInterval = 0, -- pause between sweeps per scanner (0 = back-to-back)
 
 	AutoChop = false,
@@ -565,6 +565,15 @@ local function padAll(o, l, t, r, b)
 	return p
 end
 
+-- suffix -> power of ten, matching EggGame.Config formatNumber's list (K=1e3 through Dc=1e33; Qi=1e18, Sx=1e21)
+local SUFFIX_POW = { [""] = 0 }
+do
+	local list = { "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
+	for i, sfx in ipairs(list) do
+		SUFFIX_POW[string.lower(sfx)] = i * 3
+	end
+end
+
 local function buildMenu()
 	local gui = Instance.new("ScreenGui")
 	gui.Name = "ChopHub_" .. tostring(math.random(1000, 9999))
@@ -642,7 +651,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0012"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0013"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -797,7 +806,7 @@ local function buildMenu()
 		end)
 		return render
 	end
-	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange, fmtFn, editable)
+	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange, fmtFn, editable, parseFn)
 		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, 0, 0, 46)
 		row.LayoutOrder = nextOrd(colv)
@@ -914,8 +923,12 @@ local function buildMenu()
 		if editable then
 			val.FocusLost:Connect(function()
 				-- pull the first number out of whatever was typed (strips " P", commas, etc.)
-				local raw = string.gsub(val.Text, "[^%d%.]", "")
-				local num = tonumber(raw)
+				local num
+				if parseFn then
+					num = parseFn(val.Text)
+				else
+					num = tonumber((string.gsub(val.Text, "[^%d%.]", "")))
+				end
 				if num then
 					apply(num)
 					if onChange then
@@ -1080,8 +1093,21 @@ local function buildMenu()
 	addHeader(mL, "Filter — income (qi/s)")
 	-- qi/s = how much the pet earns per second (the game's petIncome)
 	-- magnitude slider: exponent 20 (100 Qi/s) .. 23 (100 Sx/s), labeled in game format
-	addSlider(mL, "MinIncomeExp", "Min income", 12, 23, 0.1, "", nil, function(v)
+	-- typable too: "100qi", "25qa", "1.5sx" (same suffixes as the game's formatNumber)
+	addSlider(mL, "MinIncomeExp", "Min income", 12, 23, 0.01, "", nil, function(v)
 		return formatCash(10 ^ v) .. "/s"
+	end, true, function(txt)
+		local t = string.lower(string.gsub(txt, "/s", ""))
+		local n, suf = string.match(t, "([%d%.]+)%s*(%a*)")
+		n = tonumber(n)
+		if not n or n <= 0 then
+			return nil
+		end
+		local pow = SUFFIX_POW[suf or ""]
+		if pow == nil then
+			return nil
+		end
+		return math.log10(n) + pow
 	end)
 	addHeader(mL, "Filter — spend (points)")
 	-- spend cap in playtime Points. Points are scarce (small numbers), so this is a
@@ -1143,7 +1169,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0012")
+	addText(cR, "build: b0013")
 
 	selectTab("MARKET")
 
