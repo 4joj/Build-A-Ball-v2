@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0008
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0009
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -15,6 +15,7 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
 local UserInputService = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer
@@ -32,6 +33,12 @@ local connections = {}
 local EggGame = ReplicatedStorage:WaitForChild("EggGame", 15)
 local Remotes = EggGame and EggGame:FindFirstChild("Remotes")
 local MarketRemote = Remotes and Remotes:FindFirstChild("Market")
+-- farm remotes (TreeClient / FreeGift):
+--   TreeChop:FireServer(treeModel)   trees tagged "FruitTree", State == "Standing"
+--   Trees.Reach = 12, Trees.HitCooldown = 0.35, axe = Tool tagged "EggGameAxe"
+--   FreeGift:FireServer("claim") while attribute FreeGiftClaimed ~= true
+local TreeChopRemote = Remotes and Remotes:FindFirstChild("TreeChop")
+local FreeGiftRemote = Remotes and Remotes:FindFirstChild("FreeGift")
 
 local PetCfg = nil
 pcall(function()
@@ -127,6 +134,11 @@ local CFG = {
 	MinIncomeExp = 20, -- min pet income as a power of 10 (/sec). 20 = 100 Qi, 23 = 100 Sx (Qi=1e18, Sx=1e21)
 	MaxPricePoints = 2500, -- spend cap in playtime Points (0 = no cap). Points are scarce, small numbers.
 	ScanInterval = 3,
+
+	AutoChop = false,
+	AutoEquipAxe = true,
+	ChopRadius = 300, -- only chase trees within this many studs
+	AutoFreeGift = true,
 
 	Theme = "eulen",
 	HideKey = Enum.KeyCode.RightControl,
@@ -309,6 +321,120 @@ task.spawn(function()
 	end
 end)
 
+-- ============================ farm ============================
+local farm = { chop = "off", gift = "--" }
+
+local function equipAxe(char)
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not hum then
+		return false
+	end
+	local held = char:FindFirstChildOfClass("Tool")
+	if held and CollectionService:HasTag(held, "EggGameAxe") then
+		return true
+	end
+	local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if bp then
+		for _, t in ipairs(bp:GetChildren()) do
+			if t:IsA("Tool") and CollectionService:HasTag(t, "EggGameAxe") then
+				pcall(function()
+					hum:EquipTool(t)
+				end)
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- same trunk-part pick as TreeClient.register: TrunkBase, else Trunk, else PrimaryPart
+local function trunkOf(model)
+	local tb = model:FindFirstChild("TrunkBase")
+	if tb and tb:IsA("BasePart") then
+		return tb
+	end
+	local t = model:FindFirstChild("Trunk", true)
+	if t and t:IsA("BasePart") then
+		return t
+	end
+	return model.PrimaryPart
+end
+
+local function nearestTree(pos)
+	local best, bestPart, bestD = nil, nil, CFG.ChopRadius
+	for _, m in ipairs(CollectionService:GetTagged("FruitTree")) do
+		if m:IsA("Model") and m.Parent and m:GetAttribute("State") == "Standing" then
+			local part = trunkOf(m)
+			if part then
+				local d = Vector3.new(part.Position.X - pos.X, 0, part.Position.Z - pos.Z).Magnitude
+				if d < bestD then
+					best, bestPart, bestD = m, part, d
+				end
+			end
+		end
+	end
+	return best, bestPart
+end
+
+task.spawn(function()
+	while running do
+		task.wait(0.36) -- just over Trees.HitCooldown (0.35)
+		if not CFG.AutoChop then
+			farm.chop = "off"
+		elseif not TreeChopRemote then
+			farm.chop = "TreeChop remote not found"
+		else
+			local char = LocalPlayer.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if root then
+				local hasAxe = true
+				if CFG.AutoEquipAxe then
+					hasAxe = equipAxe(char)
+				end
+				local tree, part = nearestTree(root.Position)
+				if not hasAxe then
+					farm.chop = "no axe in backpack"
+				elseif not tree then
+					farm.chop = "no standing tree in range"
+				else
+					local p = part.Position
+					local flat = Vector3.new(root.Position.X - p.X, 0, root.Position.Z - p.Z)
+					local dir = flat.Magnitude > 0.5 and flat.Unit or Vector3.new(0, 0, 1)
+					local standoff = math.max(part.Size.X, part.Size.Z) / 2 + 4 -- inside Reach 12
+					local target = Vector3.new(p.X, 0, p.Z)
+					if flat.Magnitude > standoff + 5 then
+						local y = p.Y - part.Size.Y / 2 + 3
+						local at = Vector3.new(p.X, y, p.Z) + dir * standoff
+						root.CFrame = CFrame.lookAt(at, Vector3.new(target.X, y, target.Z))
+					else
+						root.CFrame = CFrame.lookAt(root.Position, Vector3.new(target.X, root.Position.Y, target.Z))
+					end
+					pcall(function()
+						TreeChopRemote:FireServer(tree)
+					end)
+					farm.chop = "chopping " .. tree.Name
+				end
+			end
+		end
+	end
+end)
+
+task.spawn(function()
+	while running do
+		if CFG.AutoFreeGift and FreeGiftRemote then
+			if LocalPlayer:GetAttribute("FreeGiftClaimed") ~= true then
+				pcall(function()
+					FreeGiftRemote:FireServer("claim")
+				end)
+				farm.gift = "claim sent"
+			else
+				farm.gift = "claimed"
+			end
+		end
+		task.wait(30)
+	end
+end)
+
 -- ============================ GUI (eulen style) ============================
 local T = {
 	bg = Color3.fromRGB(14, 14, 17),
@@ -428,7 +554,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0008"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0009"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -854,6 +980,7 @@ local function buildMenu()
 	end
 
 	addTab("MARKET")
+	addTab("FARM")
 	addTab("CONFIG")
 
 	local _, mL, mR = makePage("MARKET")
@@ -889,6 +1016,19 @@ local function buildMenu()
 		end
 	end)
 
+	local _, fL, fR = makePage("FARM")
+	addHeader(fL, "Trees", true)
+	addCheck(fL, "AutoChop", "Auto chop nearest tree")
+	addCheck(fL, "AutoEquipAxe", "Auto equip axe")
+	addSlider(fL, "ChopRadius", "Search radius", 25, 2000, 25, " studs")
+	addHeader(fL, "Gifts")
+	addCheck(fL, "AutoFreeGift", "Auto claim free gift")
+	addHeader(fR, "Status", true)
+	local chopLine = addText(fR, "chop: off")
+	local giftLine = addText(fR, "gift: --")
+	addText(fR, "radius limits it to your zone —")
+	addText(fR, "keep it small to stay put")
+
 	local _, cL, cR = makePage("CONFIG")
 	addHeader(cL, "Interface", true)
 	addButton(cL, "Accent: " .. (CFG.Theme == "turquoise" and "Turquoise" or "Blue"), function()
@@ -909,7 +1049,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0008")
+	addText(cR, "build: b0009")
 
 	selectTab("MARKET")
 
@@ -962,6 +1102,8 @@ local function buildMenu()
 			lastLine.Text = "last: " .. tostring(stats.lastBuy)
 			bestLine.Text = "best seen: " .. tostring(stats.lastSeen)
 			cashLine.Text = "cash: " .. formatCash(have("Cash"))
+			chopLine.Text = "chop: " .. tostring(farm.chop)
+			giftLine.Text = "gift: " .. tostring(farm.gift)
 			ptsLine.Text = "points: " .. formatCash(have("Points"))
 		end
 	end)
