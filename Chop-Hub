@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0010
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0011
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -133,7 +133,8 @@ local CFG = {
 	IncludeCosmic = false, -- also accept Cosmic (the tier above Celestial), when CelestialOnly
 	MinIncomeExp = 20, -- min pet income as a power of 10 (/sec). 20 = 100 Qi, 23 = 100 Sx (Qi=1e18, Sx=1e21)
 	MaxPricePoints = 2500, -- spend cap in playtime Points (0 = no cap). Points are scarce, small numbers.
-	ScanInterval = 1, -- seconds between market sweeps (0.25 min)
+	ScanInterval = 0, -- pause between sweeps per scanner (0 = back-to-back)
+	Workers = 3, -- parallel scanners
 
 	AutoChop = false,
 	AutoEquipAxe = true,
@@ -183,6 +184,8 @@ local stats = {
 	bought = 0,
 	lastBuy = "none yet",
 	lastSeen = "--",
+	rate = 0,
+	boughtAt = 0,
 }
 local tried = {} -- listing ids already attempted (id -> os.clock expiry)
 
@@ -242,9 +245,10 @@ local function tryBuy(entry, currency)
 	if price > have(currency) then
 		return "poor"
 	end
+	-- claim the id BEFORE yielding on the invoke so parallel scanners can't double-buy it
+	tried[entry.Id] = os.clock() + 30
 	local res = marketBuy(entry.Id, entry.Currency or currency, price)
 	local code = res and res.code or "nil"
-	tried[entry.Id] = os.clock() + 30
 	if code == "Bought" or code == "Inbox" or code == "Refunded" then
 		stats.bought = stats.bought + 1
 		stats.lastBuy = string.format("%s (%s) %s/s", tostring(entry.Name), tostring(entry.Tier), formatCash(entryIncome(entry)))
@@ -253,69 +257,123 @@ local function tryBuy(entry, currency)
 	return code
 end
 
+local function handleEntries(entries, currency, acc)
+	for _, entry in ipairs(entries) do
+		if type(entry) == "table" and entry.Id and not entry.Mine and not tried[entry.Id] then
+			acc.seen = acc.seen + 1
+			local ok, inc = qualifies(entry)
+			if inc > acc.best then
+				acc.best = inc
+				acc.bestName = tostring(entry.Name)
+			end
+			if ok then
+				local r = tryBuy(entry, currency)
+				if r == "bought" then
+					stats.status = "bought " .. tostring(entry.Name)
+					stats.boughtAt = os.clock()
+				end
+			end
+		end
+	end
+end
+
+-- one pass over the market. page 1 first (tells us page count), then every other
+-- page requested at the same time instead of one after another.
+local function sweep()
+	local acc = { seen = 0, best = 0, bestName = "--" }
+	for _, currency in ipairs(currenciesToScan()) do
+		for _, tier in ipairs(tiersToScan()) do
+			if not (running and CFG.AutoBuy) then
+				return acc
+			end
+			local res = marketList("Pet", currency, tier, 1)
+			if res and res.ok and type(res.entries) == "table" then
+				handleEntries(res.entries, currency, acc)
+				local pages = math.min((type(res.pages) == "number" and res.pages) or 1, 50)
+				if pages > 1 then
+					local left = pages - 1
+					for pg = 2, pages do
+						task.spawn(function()
+							local r2 = marketList("Pet", currency, tier, pg)
+							if r2 and r2.ok and type(r2.entries) == "table" then
+								handleEntries(r2.entries, currency, acc)
+							end
+							left = left - 1
+						end)
+					end
+					local t0 = os.clock()
+					while left > 0 and os.clock() - t0 < 5 do
+						task.wait()
+					end
+				end
+			elseif res and res.code then
+				stats.listErr = tostring(res.code)
+			end
+		end
+	end
+	return acc
+end
+
+local sweeps = 0
+local workersOn = {}
+
+local function startWorker(id)
+	workersOn[id] = true
+	task.spawn(function()
+		task.wait((id - 1) * 0.07) -- stagger so scanners don't all hit at once
+		while running and CFG.AutoBuy and marketReady() and id <= CFG.Workers do
+			local acc = sweep()
+			sweeps = sweeps + 1
+			stats.scanned = acc.seen
+			if acc.best > 0 then
+				stats.lastSeen = string.format("%s %s/s", acc.bestName, formatCash(acc.best))
+			end
+			if CFG.ScanInterval > 0 then
+				task.wait(CFG.ScanInterval)
+			else
+				task.wait()
+			end
+		end
+		workersOn[id] = nil
+	end)
+end
+
+-- supervisor: keeps the requested number of scanners alive, reports speed
 task.spawn(function()
+	local windowStart, windowSweeps = os.clock(), 0
 	while running do
-		task.wait(math.max(0.25, CFG.ScanInterval))
+		task.wait(0.25)
 		if not CFG.AutoBuy then
 			stats.status = "paused"
+			stats.rate = 0
 		elseif not marketReady() then
 			stats.status = "market remote not found"
 		else
-			-- expire old tried ids
+			for id = 1, CFG.Workers do
+				if not workersOn[id] then
+					startWorker(id)
+				end
+			end
 			local now = os.clock()
 			for id, exp in pairs(tried) do
 				if now >= exp then
 					tried[id] = nil
 				end
 			end
-
-			local seen, best, bestName = 0, 0, "--"
-			for _, currency in ipairs(currenciesToScan()) do
-				for _, tier in ipairs(tiersToScan()) do
-					local page = 1
-					local pages = 1
-					repeat
-						if not (running and CFG.AutoBuy) then
-							break
-						end
-						stats.status = string.format("scanning %s / %s p%d", tier, currency, page)
-						local res = marketList("Pet", currency, tier, page)
-						if res and res.ok and type(res.entries) == "table" then
-							pages = (type(res.pages) == "number" and res.pages) or 1
-							for _, entry in ipairs(res.entries) do
-								if type(entry) == "table" and entry.Id and not entry.Mine and not tried[entry.Id] then
-									seen = seen + 1
-									local ok, inc = qualifies(entry)
-									if inc > best then
-										best = inc
-										bestName = tostring(entry.Name)
-									end
-									if ok then
-										local r = tryBuy(entry, currency)
-										if r == "bought" then
-											stats.status = "bought " .. tostring(entry.Name)
-											task.wait(0.35) -- let wallet/listing settle
-										end
-									end
-								end
-							end
-						else
-							pages = page -- stop paging on a bad/empty response
-							if res and res.code then
-								stats.status = "list: " .. tostring(res.code)
-							end
-						end
-						page = page + 1
-						task.wait(0.1)
-					until page > pages or page > 50
+			if now - windowStart >= 1 then
+				stats.rate = (sweeps - windowSweeps) / (now - windowStart)
+				windowStart, windowSweeps = now, sweeps
+			end
+			if now - stats.boughtAt >= 3 then
+				local active = 0
+				for _ in pairs(workersOn) do
+					active = active + 1
 				end
-			end
-			stats.scanned = seen
-			if best > 0 then
-				stats.lastSeen = string.format("%s %s/s", bestName, formatCash(best))
-			end
-			if CFG.AutoBuy then
-				stats.status = string.format("idle — watching (%d listings)", seen)
+				stats.status = string.format("watching — %.1f scans/s · %d scanners", stats.rate or 0, active)
+				if stats.listErr then
+					stats.status = stats.status .. " · list: " .. stats.listErr
+					stats.listErr = nil
+				end
 			end
 		end
 	end
@@ -554,7 +612,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0010"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0011"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -998,7 +1056,13 @@ local function buildMenu()
 	-- spend cap in playtime Points. Points are scarce (small numbers), so this is a
 	-- plain linear slider 1..10000, with a typable value box kept in sync.
 	addSlider(mL, "MaxPricePoints", "Max price", 1, 10000, 1, " P", nil, nil, true)
-	addSlider(mL, "ScanInterval", "Scan every", 0.25, 10, 0.25, "s")
+	addSlider(mL, "ScanInterval", "Scan delay", 0, 5, 0.05, "s", nil, function(v)
+		if v <= 0 then
+			return "none"
+		end
+		return string.format("%.2fs", v)
+	end)
+	addSlider(mL, "Workers", "Scanners", 1, 8, 1, "")
 
 	addHeader(mR, "Status", true)
 	local sLine = addText(mR, "status: idle")
@@ -1049,7 +1113,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0010")
+	addText(cR, "build: b0011")
 
 	selectTab("MARKET")
 
