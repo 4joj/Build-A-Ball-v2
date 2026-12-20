@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0027
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0028
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -556,32 +556,13 @@ local function countBuy(fr, label, paid)
 	st.last = "BOUGHT " .. label .. " @ " .. tostring(paid) .. " P"
 end
 
--- Live log: 3 buys landed back-to-back, then every buy answered "Later" in <50ms.
--- That's a per-player purchase cooldown, not lag. So after a Later we wait it out and
--- retry the same listing instead of hammering the next one.
-local buyPace = { gap = 0.35, laterAt = 0 }
-
+-- Live log: a buy answers "Later" while ANOTHER player is mid-checkout on that exact listing
+-- (server locks it), then "Gone" once they finish (pattern: Later, Later, Gone). It's a race,
+-- not a cooldown: never slow down on it. One quick try per listing; anything that said
+-- "Later" gets one more try after the pass, in case the other buyer's checkout failed.
 local function buyListing(o, currency, price)
-	local code, r
-	for attempt = 1, 8 do
-		local wait = buyPace.gap - (os.clock() - (buyPace.lastAt or 0))
-		if wait > 0 then
-			task.wait(wait)
-		end
-		buyPace.lastAt = os.clock()
-		r = marketCall(true, "buy", o.Id, currency, price)
-		code = r and r.code or "nil"
-		if code == "Later" or code == "Busy" then
-			buyPace.gap = math.min(buyPace.gap * 1.6 + 0.4, 4) -- back off
-			logLine("    cooldown, next try in", string.format("%.1fs", buyPace.gap), "(attempt " .. attempt .. ")")
-		else
-			if code == "Bought" or code == "Inbox" or code == "Refunded" then
-				buyPace.gap = math.max(0.35, buyPace.gap * 0.7) -- ease back in
-			end
-			break
-		end
-	end
-	return code
+	local r = marketCall(true, "buy", o.Id, currency, price)
+	return r and r.code or "nil"
 end
 
 local function offersFallback(fr, key, e, currency, cap)
@@ -609,15 +590,51 @@ local function offersFallback(fr, key, e, currency, cap)
 	end
 	logLine("    ", fr.name, label, "listings:", #res.entries, "· cheapest", tostring(cheapest), "P")
 	local boughtAny = false
+	-- cheapest first, so a race we can win is tried before the server re-prices anything
+	local cand = {}
 	for _, o in ipairs(res.entries) do
 		local price = tonumber(o.Price)
-		if o.Id ~= nil and not o.Mine and price and price <= cap and price <= have(currency) and CFG[fr.on] then
-			local code = buyListing(o, currency, price)
+		if o.Id ~= nil and not o.Mine and price and price <= cap then
+			table.insert(cand, { o = o, price = price })
+		end
+	end
+	table.sort(cand, function(x, y)
+		return x.price < y.price
+	end)
+	local retry = {}
+	local won, lost, locked = 0, 0, 0
+	for _, c in ipairs(cand) do
+		if not CFG[fr.on] or c.price > have(currency) then
+			break
+		end
+		local code = buyListing(c.o, currency, c.price)
+		if code == "Bought" or code == "Inbox" or code == "Refunded" then
+			countBuy(fr, label, c.price)
+			boughtAny = true
+			won = won + 1
+		elseif code == "Later" or code == "Busy" then
+			locked = locked + 1
+			table.insert(retry, c)
+		else
+			lost = lost + 1
+		end
+	end
+	if #retry > 0 and CFG[fr.on] then
+		task.wait(0.6) -- give the other buyer's checkout a moment to fail or finish
+		for _, c in ipairs(retry) do
+			if not CFG[fr.on] or c.price > have(currency) then
+				break
+			end
+			local code = buyListing(c.o, currency, c.price)
 			if code == "Bought" or code == "Inbox" or code == "Refunded" then
-				countBuy(fr, label, price)
+				countBuy(fr, label, c.price)
 				boughtAny = true
+				won = won + 1
 			end
 		end
+	end
+	if #cand > 0 then
+		logLine("    ", fr.name, label, "race:", won, "won ·", lost, "gone ·", locked, "locked by others")
 	end
 	if not boughtAny then
 		st.last = label .. " listings · cheapest " .. tostring(cheapest or "?") .. " P"
@@ -1111,7 +1128,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0027"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0028"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1754,7 +1771,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0027")
+	addText(cR, "build: b0028")
 
 	selectTab("MARKET")
 
