@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0005
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0006
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -429,7 +429,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0005"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0006"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -828,11 +828,8 @@ local function buildMenu()
 	addSlider(mL, "MinQiPerSec", "Min income", 1, 100, 1, " Qi/s")
 	addHeader(mL, "Filter — spend (points)")
 	-- spend cap in playtime Points. Points are scarce (small numbers), so this is a
-	-- plain linear slider. far-left (0) = no cap.
-	addSlider(mL, "MaxPricePoints", "Max price", 0, 10000, 25, " P", nil, function(v)
-		if v <= 0 then
-			return "no cap"
-		end
+	-- plain linear slider, 1 to 10000.
+	addSlider(mL, "MaxPricePoints", "Max price", 1, 10000, 1, " P", nil, function(v)
 		return "under " .. tostring(math.floor(v + 0.5)) .. " P"
 	end)
 	addSlider(mL, "ScanInterval", "Scan every", 1, 10, 1, "s")
@@ -873,7 +870,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0005")
+	addText(cR, "build: b0006")
 
 	selectTab("MARKET")
 
