@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0017
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0018
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -177,6 +177,8 @@ local CFG = {
 	MaxPricePoints = 100, -- spend cap in playtime Points (0 = no cap). Points are scarce, small numbers.
 	AutoBuyBerry = false, -- Fruit tab of the market: buy Quantum Berry
 	BerryMaxPoints = 10, -- buy the moment one is listed at or under this many Points
+	AutoBuyMelon = false, -- Fruit tab: buy Zero-G Melon
+	MelonMaxPoints = 10, -- melon buy trigger, in Points
 	ScanInterval = 0, -- pause between sweeps per scanner (0 = back-to-back)
 
 	AutoChop = false,
@@ -227,8 +229,7 @@ local stats = {
 	bought = 0,
 	lastBuy = "none yet",
 	lastSeen = "--",
-	berries = 0,
-	berryLow = "--",
+	fruit = {},
 	rate = 0,
 	boughtAt = 0,
 }
@@ -283,10 +284,25 @@ end
 --   groups(kind, currency, tier, all)              -> { ok, groups = { {Key, Count, Lowest, Mine, Name, Mutation} }, more }
 --   buyCheapest(kind, currency, tier, key, maxPrice) -> { code = "Bought"|"Inbox"|"PriceUp"|"Gone" or another code, Lowest, Price }
 -- buyCheapest makes the server pick the cheapest unit in the stack and refuse if it's over maxPrice.
-local BERRY = "Quantum Berry"
+local FRUITS = {
+	{ name = "Quantum Berry", on = "AutoBuyBerry", cap = "BerryMaxPoints", short = "berry" },
+	{ name = "Zero-G Melon", on = "AutoBuyMelon", cap = "MelonMaxPoints", short = "melon" },
+}
+for _, fr in ipairs(FRUITS) do
+	stats.fruit[fr.name] = { got = 0, low = "--" }
+end
+
+local function anyFruitOn()
+	for _, fr in ipairs(FRUITS) do
+		if CFG[fr.on] then
+			return true
+		end
+	end
+	return false
+end
 
 local function marketActive()
-	return CFG.AutoBuy or CFG.AutoBuyBerry
+	return CFG.AutoBuy or anyFruitOn()
 end
 
 local function tryBuy(entry, currency, cap)
@@ -340,31 +356,32 @@ local function handleEntries(entries, currency, acc)
 	end
 end
 
--- Quantum Berry: read the stacks, and for any stack whose cheapest unit is at or
--- under the cap, keep calling buyCheapest until the server says it's gone/over cap.
-local function berryPass(acc)
-	local cap = CFG.BerryMaxPoints or 0
+-- Fruit snipe: read the stacks for one fruit, and for any stack whose cheapest unit
+-- is at or under the cap, keep calling buyCheapest until the server says gone/over cap.
+local function fruitPass(fr)
+	local cap = CFG[fr.cap] or 0
+	local low = nil
 	for _, currency in ipairs(currenciesToScan()) do
-		if not (running and CFG.AutoBuyBerry) then
-			return
+		if not (running and CFG[fr.on]) then
+			break
 		end
-		local res = marketCall(false, "groups", "Fruit", currency, BERRY, true)
+		local res = marketCall(false, "groups", "Fruit", currency, fr.name, true)
 		if res and res.code == "Later" then
 			stats.listErr = "Later"
 		elseif res and res.ok and type(res.groups) == "table" then
 			for _, g in ipairs(res.groups) do
 				if type(g) == "table" and g.Key ~= nil then
-					local low = tonumber(g.Lowest)
+					local glow = tonumber(g.Lowest)
 					local avail = (tonumber(g.Count) or 0) - (tonumber(g.Mine) or 0)
-					if low and avail > 0 and (acc.berryLow == nil or low < acc.berryLow) then
-						acc.berryLow = low
+					if glow and avail > 0 and (low == nil or glow < low) then
+						low = glow
 					end
 					local tries = 0
-					while CFG.AutoBuyBerry and avail > 0 and low and low <= cap and low <= have(currency) and tries < 25 do
+					while CFG[fr.on] and avail > 0 and glow and glow <= cap and glow <= have(currency) and tries < 25 do
 						tries = tries + 1
 						local r, code
 						for _ = 1, 4 do
-							r = marketCall(true, "buyCheapest", "Fruit", currency, BERRY, g.Key, cap)
+							r = marketCall(true, "buyCheapest", "Fruit", currency, fr.name, g.Key, cap)
 							code = r and r.code or "nil"
 							if code ~= "Busy" then
 								break
@@ -373,12 +390,13 @@ local function berryPass(acc)
 						end
 						if code == "Bought" or code == "Inbox" then
 							avail = avail - 1
-							stats.berries = stats.berries + 1
+							local st = stats.fruit[fr.name]
+							st.got = st.got + 1
 							stats.bought = stats.bought + 1
-							local paid = r and tonumber(r.Price) or low
+							local paid = r and tonumber(r.Price) or glow
 							local mut = (type(g.Mutation) == "string" and g.Mutation ~= "Normal") and (" " .. g.Mutation) or ""
-							stats.lastBuy = string.format("%s%s for %s P", BERRY, mut, tostring(paid))
-							stats.status = "bought " .. BERRY
+							stats.lastBuy = string.format("%s%s for %s P", fr.name, mut, tostring(paid))
+							stats.status = "bought " .. fr.name
 							stats.boughtAt = os.clock()
 						else
 							break -- PriceUp / Gone / poor: nothing more at our price in this stack
@@ -390,14 +408,17 @@ local function berryPass(acc)
 			stats.listErr = tostring(res.code)
 		end
 	end
+	stats.fruit[fr.name].low = low and (tostring(low) .. " P") or "none listed"
 end
 
 -- one pass over the market. page 1 first (tells us page count), then every other
 -- page requested at the same time instead of one after another.
 local function sweep()
-	local acc = { seen = 0, best = 0, bestName = "--", berryLow = nil }
-	if CFG.AutoBuyBerry then
-		berryPass(acc)
+	local acc = { seen = 0, best = 0, bestName = "--" }
+	for _, fr in ipairs(FRUITS) do
+		if CFG[fr.on] then
+			fruitPass(fr)
+		end
 	end
 	local jobs = {}
 	if CFG.AutoBuy then
@@ -452,9 +473,6 @@ local function startWorker(id)
 			stats.scanned = acc.seen
 			if acc.best > 0 then
 				stats.lastSeen = string.format("%s %s/s", acc.bestName, formatCash(acc.best))
-			end
-			if CFG.AutoBuyBerry then
-				stats.berryLow = acc.berryLow and (tostring(acc.berryLow) .. " P") or "none listed"
 			end
 			if CFG.ScanInterval > 0 then
 				task.wait(CFG.ScanInterval)
@@ -745,7 +763,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0017"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0018"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1207,9 +1225,11 @@ local function buildMenu()
 	-- spend cap in playtime Points. Points are scarce (small numbers), so this is a
 	-- plain linear slider 1..10000, with a typable value box kept in sync.
 	addSlider(mL, "MaxPricePoints", "Max price", 1, 10000, 1, " P", nil, nil, true)
-	addHeader(mL, "Fruit — Quantum Berry")
+	addHeader(mL, "Fruit snipe")
 	addCheck(mL, "AutoBuyBerry", "Auto buy Quantum Berry")
 	addSlider(mL, "BerryMaxPoints", "Berry max", 1, 10000, 1, " P", nil, nil, true)
+	addCheck(mL, "AutoBuyMelon", "Auto buy Zero-G Melon")
+	addSlider(mL, "MelonMaxPoints", "Melon max", 1, 10000, 1, " P", nil, nil, true)
 	addHeader(mL, "Speed")
 	addSlider(mL, "ScanInterval", "Scan delay", 0, 5, 0.05, "s", nil, function(v)
 		if v <= 0 then
@@ -1224,6 +1244,7 @@ local function buildMenu()
 	local lastLine = addText(mR, "last: none yet")
 	local bestLine = addText(mR, "best seen: --")
 	local berryLine = addText(mR, "berry: --")
+	local melonLine = addText(mR, "melon: --")
 	addHeader(mR, "Wallet")
 	local ptsLine = addText(mR, "points: --")
 	local cashLine = addText(mR, "cash: --")
@@ -1268,7 +1289,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0017")
+	addText(cR, "build: b0018")
 
 	selectTab("MARKET")
 
@@ -1320,7 +1341,9 @@ local function buildMenu()
 			boughtLine.Text = "bought: " .. tostring(stats.bought)
 			lastLine.Text = "last: " .. tostring(stats.lastBuy)
 			bestLine.Text = "best seen: " .. tostring(stats.lastSeen)
-			berryLine.Text = string.format("berry: buy at ≤%d P · market now %s · got %d", CFG.BerryMaxPoints or 0, tostring(stats.berryLow), stats.berries)
+			local sb, sm = stats.fruit["Quantum Berry"], stats.fruit["Zero-G Melon"]
+			berryLine.Text = string.format("berry: buy ≤%d P · now %s · got %d", CFG.BerryMaxPoints or 0, tostring(sb.low), sb.got)
+			melonLine.Text = string.format("melon: buy ≤%d P · now %s · got %d", CFG.MelonMaxPoints or 0, tostring(sm.low), sm.got)
 			cashLine.Text = "cash: " .. formatCash(have("Cash"))
 			chopLine.Text = "chop: " .. tostring(farm.chop)
 			giftLine.Text = "gift: " .. tostring(farm.gift)
