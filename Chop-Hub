@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0025
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0026
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -543,6 +543,68 @@ local function pickTargets(fr)
 	return out
 end
 
+-- Fallback when buyCheapest says "Later": open the stack's individual listings the way the
+-- game's ">" button does (MarketGroups.loadOffers -> offers(kind, currency, tier, key, 1),
+-- entries carry Id / Price / Mine) and buy one by Id (offerRow -> buy(Id, currency, Price)).
+local function countBuy(fr, label, paid)
+	local st = stats.fruit[fr.name]
+	st.got = st.got + 1
+	stats.bought = stats.bought + 1
+	stats.lastBuy = string.format("%s %s for %s P", fr.name, label, tostring(paid))
+	stats.status = "bought " .. fr.name
+	stats.boughtAt = os.clock()
+	st.last = "BOUGHT " .. label .. " @ " .. tostring(paid) .. " P"
+end
+
+local function offersFallback(fr, key, e, currency, cap)
+	local st = stats.fruit[fr.name]
+	local label = e.mut or key
+	if os.clock() - (e.offersAt or 0) < 6 then
+		return false -- don't burn the read allowance re-opening the same stack
+	end
+	e.offersAt = os.clock()
+	local res = marketCall("hi", "offers", "Fruit", currency, fr.name, key, 1)
+	if not (res and res.ok and type(res.entries) == "table") then
+		st.last = label .. ": busy, listings " .. tostring(res and res.code or "no answer")
+		return false
+	end
+	local cheapest = nil
+	for _, o in ipairs(res.entries) do
+		local price = tonumber(o.Price)
+		if price and not o.Mine and (cheapest == nil or price < cheapest) then
+			cheapest = price
+		end
+	end
+	if cheapest then
+		e.price = cheapest
+		e.at = os.clock()
+	end
+	logLine("    ", fr.name, label, "listings:", #res.entries, "· cheapest", tostring(cheapest), "P")
+	local boughtAny = false
+	for _, o in ipairs(res.entries) do
+		local price = tonumber(o.Price)
+		if o.Id ~= nil and not o.Mine and price and price <= cap and price <= have(currency) and CFG[fr.on] then
+			local r, code
+			for _ = 1, 3 do
+				r = marketCall(true, "buy", o.Id, currency, price)
+				code = r and r.code or "nil"
+				if code ~= "Busy" and code ~= "Later" then
+					break
+				end
+				task.wait(0.3)
+			end
+			if code == "Bought" or code == "Inbox" or code == "Refunded" then
+				countBuy(fr, label, price)
+				boughtAny = true
+			end
+		end
+	end
+	if not boughtAny then
+		st.last = label .. " listings · cheapest " .. tostring(cheapest or "?") .. " P"
+	end
+	return boughtAny
+end
+
 local function snipeOnce(fr, key, e, currency, cap)
 	local st = stats.fruit[fr.name]
 	if cap > have(currency) then
@@ -555,15 +617,13 @@ local function snipeOnce(fr, key, e, currency, cap)
 	p.probes = p.probes + 1
 	local label = e.mut or key
 	if code == "Bought" or code == "Inbox" then
-		st.got = st.got + 1
-		stats.bought = stats.bought + 1
 		local paid = r and tonumber(r.Price) or cap
-		stats.lastBuy = string.format("%s %s for %s P", fr.name, label, tostring(paid))
-		stats.status = "bought " .. fr.name
-		stats.boughtAt = os.clock()
-		st.last = "BOUGHT " .. label .. " @ " .. tostring(paid) .. " P"
+		countBuy(fr, label, paid)
 		logLine("BUY ", fr.name, label, key, "-> BOUGHT", dumpT(r))
 		return true
+	elseif code == "Later" then
+		-- stack-level buy refused while the server rebuilds; go through the listings instead
+		return offersFallback(fr, key, e, currency, cap)
 	elseif code == "PriceUp" then
 		local nl = r and tonumber(r.Lowest)
 		if nl then
@@ -1020,7 +1080,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0025"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0026"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1663,7 +1723,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0025")
+	addText(cR, "build: b0026")
 
 	selectTab("MARKET")
 
