@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0004
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0005
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -123,9 +123,10 @@ end
 -- ============================ config ============================
 local CFG = {
 	AutoBuy = false,
-	CelestialOnly = true,
+	CelestialOnly = true, -- restrict to top tier(s); off = any tier
+	IncludeCosmic = false, -- also accept Cosmic (the tier above Celestial), when CelestialOnly
 	MinQiPerSec = 10, -- buy only pets over this many qi/s (qi = income/sec)
-	MaxPricePoints = 1000, -- spend cap in playtime Points (0 = no cap). Points are scarce, small numbers.
+	MaxPricePoints = 2500, -- spend cap in playtime Points (0 = no cap). Points are scarce, small numbers.
 	ScanInterval = 3,
 
 	Theme = "eulen",
@@ -178,7 +179,11 @@ local tried = {} -- listing ids already attempted (id -> os.clock expiry)
 -- mirrors MarketMenu.fetchList: list "Pet" by currency+tier, page by page.
 local function tiersToScan()
 	if CFG.CelestialOnly then
-		return { "Celestial" }
+		local t = { "Celestial" }
+		if CFG.IncludeCosmic then
+			table.insert(t, "Cosmic")
+		end
+		return t
 	end
 	-- not celestial-only: scan every tier the config knows
 	local t = {}
@@ -201,8 +206,11 @@ local function currenciesToScan()
 end
 
 local function qualifies(entry)
-	if CFG.CelestialOnly and entry.Tier ~= "Celestial" then
-		return false, 0
+	if CFG.CelestialOnly then
+		local okTier = entry.Tier == "Celestial" or (CFG.IncludeCosmic and entry.Tier == "Cosmic")
+		if not okTier then
+			return false, 0
+		end
 	end
 	local inc = entryIncome(entry)
 	if inc < CFG.MinQiPerSec * QI then
@@ -421,7 +429,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0004"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0005"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -814,6 +822,7 @@ local function buildMenu()
 	addHeader(mL, "Auto buy", true)
 	addCheck(mL, "AutoBuy", "Auto buy pets")
 	addCheck(mL, "CelestialOnly", "Celestial only")
+	addCheck(mL, "IncludeCosmic", "Include Cosmic")
 	addHeader(mL, "Filter — income (qi/s)")
 	-- qi/s = how much the pet earns per second (the game's petIncome)
 	addSlider(mL, "MinQiPerSec", "Min income", 1, 100, 1, " Qi/s")
@@ -864,7 +873,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0004")
+	addText(cR, "build: b0005")
 
 	selectTab("MARKET")
 
