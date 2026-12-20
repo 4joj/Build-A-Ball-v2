@@ -1,0 +1,926 @@
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0001
+-- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
+-- clears a qi/s threshold. Every remote name, action string, payload shape and
+-- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
+-- nothing invented:
+--   Market remote : EggGame.Remotes.Market  (RemoteFunction)
+--     list : Market:InvokeServer("list", kind, currency, tier, page)
+--            -> { ok, entries = { {Id,Name,Tier,Mutation,Giant,XP,Currency,Price,Mine} }, page, pages, code }
+--     buy  : Market:InvokeServer("buy", Id, Currency, Price)
+--            -> { code = "Bought" | "Inbox" | "Refunded" | "Gone" | "PriceUp" | others }
+--   income : require(EggGame.Config).petIncome(Tier, Mutation, Giant, Name)  -- per second
+--   Qi magnitude = 10^18, so "10 qi/s" = 1e19.  Celestial is a Tier.
+--   Cash  = LocalPlayer.Wallet.Cash.Value   Points = LocalPlayer:GetAttribute("TimePoints")
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+
+if _G.__ChopHub then
+	pcall(function()
+		_G.__ChopHub.destroy()
+	end)
+end
+
+local running = true
+local connections = {}
+
+-- ============================ game hooks ============================
+local EggGame = ReplicatedStorage:WaitForChild("EggGame", 15)
+local Remotes = EggGame and EggGame:FindFirstChild("Remotes")
+local MarketRemote = Remotes and Remotes:FindFirstChild("Market")
+
+local PetCfg = nil
+pcall(function()
+	PetCfg = require(EggGame:FindFirstChild("Config"))
+end)
+
+local QI = 1e18 -- "Qi" suffix = 10^18 in the game's number formatter
+
+local function marketReady()
+	return MarketRemote ~= nil and MarketRemote:IsA("RemoteFunction") and PetCfg ~= nil
+end
+
+-- income/sec for a listing, using the game's own formula
+local function entryIncome(entry)
+	if not (PetCfg and entry) then
+		return 0
+	end
+	local giant = entry.Giant
+	if typeof(giant) ~= "number" or giant ~= giant then
+		giant = 0
+	end
+	local ok, res = pcall(PetCfg.petIncome, entry.Tier, entry.Mutation, giant, entry.Name)
+	if ok and type(res) == "number" and res == res then
+		return res
+	end
+	return 0
+end
+
+local function formatCash(n)
+	if PetCfg and type(PetCfg.formatNumber) == "function" then
+		local ok, s = pcall(PetCfg.formatNumber, n)
+		if ok then
+			return s
+		end
+	end
+	return tostring(math.floor(n or 0))
+end
+
+-- wallet reads, matching MarketMenu.have()
+local function have(currency)
+	if currency == "Points" then
+		local a = LocalPlayer:GetAttribute("TimePoints")
+		return (typeof(a) ~= "number" or a ~= a) and 0 or a
+	end
+	local wallet = LocalPlayer:FindFirstChild("Wallet")
+	local cash = wallet and wallet:FindFirstChild("Cash")
+	if cash and cash:IsA("ValueBase") and type(cash.Value) == "number" then
+		return cash.Value
+	end
+	return 0
+end
+
+local function marketList(kind, currency, tier, page)
+	if not marketReady() then
+		return nil
+	end
+	local ok, res = pcall(function()
+		return MarketRemote:InvokeServer("list", kind, currency, tier, page)
+	end)
+	if ok and type(res) == "table" then
+		return res
+	end
+	return nil
+end
+
+local function marketBuy(id, currency, price)
+	if not marketReady() then
+		return nil
+	end
+	local ok, res = pcall(function()
+		return MarketRemote:InvokeServer("buy", id, currency, price)
+	end)
+	if ok and type(res) == "table" then
+		return res
+	end
+	return nil
+end
+
+-- ============================ config ============================
+local CFG = {
+	AutoBuy = false,
+	CelestialOnly = true,
+	UsePoints = true, -- also scan/buy listings priced in Points
+	MinQiPerSec = 10, -- buy only pets over this many qi/s
+	MaxPriceQi = 0, -- price cap in Qi (0 = no cap)
+	ScanInterval = 3,
+
+	Theme = "eulen",
+	HideKey = Enum.KeyCode.RightControl,
+}
+
+local CONFIG_FILE = "ChopHub_config.json"
+local function hasFS()
+	return typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
+end
+local function saveConfig()
+	if not hasFS() then
+		return
+	end
+	local out = {}
+	for k, v in pairs(CFG) do
+		out[k] = (typeof(v) == "EnumItem") and v.Name or v
+	end
+	pcall(function()
+		writefile(CONFIG_FILE, game:GetService("HttpService"):JSONEncode(out))
+	end)
+end
+local function loadConfig()
+	if not hasFS() or not isfile(CONFIG_FILE) then
+		return
+	end
+	pcall(function()
+		local data = game:GetService("HttpService"):JSONDecode(readfile(CONFIG_FILE))
+		for k, v in pairs(data) do
+			if k == "HideKey" and type(v) == "string" and Enum.KeyCode[v] then
+				CFG.HideKey = Enum.KeyCode[v]
+			elseif CFG[k] ~= nil and typeof(CFG[k]) ~= "EnumItem" then
+				CFG[k] = v
+			end
+		end
+	end)
+end
+loadConfig()
+
+local stats = {
+	status = "idle",
+	scanned = 0,
+	bought = 0,
+	lastBuy = "none yet",
+	lastSeen = "--",
+}
+local tried = {} -- listing ids already attempted (id -> os.clock expiry)
+
+-- ============================ auto-buy loop ============================
+-- mirrors MarketMenu.fetchList: list "Pet" by currency+tier, page by page.
+local function tiersToScan()
+	if CFG.CelestialOnly then
+		return { "Celestial" }
+	end
+	-- not celestial-only: scan every tier the config knows
+	local t = {}
+	if PetCfg and type(PetCfg.Tiers) == "table" then
+		for _, v in ipairs(PetCfg.Tiers) do
+			table.insert(t, v)
+		end
+	else
+		t = { "Celestial" }
+	end
+	return t
+end
+
+local function currenciesToScan()
+	if CFG.UsePoints then
+		return { "Cash", "Points" }
+	end
+	return { "Cash" }
+end
+
+local function qualifies(entry)
+	if CFG.CelestialOnly and entry.Tier ~= "Celestial" then
+		return false, 0
+	end
+	local inc = entryIncome(entry)
+	if inc < CFG.MinQiPerSec * QI then
+		return false, inc
+	end
+	return true, inc
+end
+
+local function tryBuy(entry, currency)
+	local price = entry.Price
+	if typeof(price) ~= "number" or price ~= price then
+		price = 0
+	end
+	if CFG.MaxPriceQi > 0 and price > CFG.MaxPriceQi * QI then
+		return "overCap"
+	end
+	if price > have(currency) then
+		return "poor"
+	end
+	local res = marketBuy(entry.Id, entry.Currency or currency, price)
+	local code = res and res.code or "nil"
+	tried[entry.Id] = os.clock() + 30
+	if code == "Bought" or code == "Inbox" or code == "Refunded" then
+		stats.bought = stats.bought + 1
+		stats.lastBuy = string.format("%s (%s) %s/s", tostring(entry.Name), tostring(entry.Tier), formatCash(entryIncome(entry)))
+		return "bought"
+	end
+	return code
+end
+
+task.spawn(function()
+	while running do
+		task.wait(math.max(1, CFG.ScanInterval))
+		if not CFG.AutoBuy then
+			stats.status = "paused"
+		elseif not marketReady() then
+			stats.status = "market remote not found"
+		else
+			-- expire old tried ids
+			local now = os.clock()
+			for id, exp in pairs(tried) do
+				if now >= exp then
+					tried[id] = nil
+				end
+			end
+
+			local seen, best, bestName = 0, 0, "--"
+			for _, currency in ipairs(currenciesToScan()) do
+				for _, tier in ipairs(tiersToScan()) do
+					local page = 1
+					local pages = 1
+					repeat
+						if not (running and CFG.AutoBuy) then
+							break
+						end
+						stats.status = string.format("scanning %s / %s p%d", tier, currency, page)
+						local res = marketList("Pet", currency, tier, page)
+						if res and res.ok and type(res.entries) == "table" then
+							pages = (type(res.pages) == "number" and res.pages) or 1
+							for _, entry in ipairs(res.entries) do
+								if type(entry) == "table" and entry.Id and not entry.Mine and not tried[entry.Id] then
+									seen = seen + 1
+									local ok, inc = qualifies(entry)
+									if inc > best then
+										best = inc
+										bestName = tostring(entry.Name)
+									end
+									if ok then
+										local r = tryBuy(entry, currency)
+										if r == "bought" then
+											stats.status = "bought " .. tostring(entry.Name)
+											task.wait(0.35) -- let wallet/listing settle
+										end
+									end
+								end
+							end
+						else
+							pages = page -- stop paging on a bad/empty response
+							if res and res.code then
+								stats.status = "list: " .. tostring(res.code)
+							end
+						end
+						page = page + 1
+						task.wait(0.1)
+					until page > pages or page > 50
+				end
+			end
+			stats.scanned = seen
+			if best > 0 then
+				stats.lastSeen = string.format("%s %s/s", bestName, formatCash(best))
+			end
+			if CFG.AutoBuy then
+				stats.status = string.format("idle — watching (%d listings)", seen)
+			end
+		end
+	end
+end)
+
+-- ============================ GUI (eulen style) ============================
+local T = {
+	bg = Color3.fromRGB(14, 14, 17),
+	bar = Color3.fromRGB(11, 11, 14),
+	side = Color3.fromRGB(16, 16, 20),
+	surf = Color3.fromRGB(22, 23, 28),
+	surf2 = Color3.fromRGB(28, 29, 35),
+	line = Color3.fromRGB(33, 35, 42),
+	text = Color3.fromRGB(232, 234, 239),
+	sub = Color3.fromRGB(140, 146, 158),
+	dim = Color3.fromRGB(92, 98, 110),
+	accent = Color3.fromRGB(59, 130, 246),
+	track = Color3.fromRGB(35, 37, 44),
+}
+if CFG.Theme == "turquoise" then
+	T.accent = Color3.fromRGB(43, 224, 196)
+end
+
+local function corner(o, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 6)
+	c.Parent = o
+	return c
+end
+local function stroke(o, col, th)
+	local s = Instance.new("UIStroke")
+	s.Color = col
+	s.Thickness = th or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = o
+	return s
+end
+local function padAll(o, l, t, r, b)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, l)
+	p.PaddingTop = UDim.new(0, t or l)
+	p.PaddingRight = UDim.new(0, r or l)
+	p.PaddingBottom = UDim.new(0, b or t or l)
+	p.Parent = o
+	return p
+end
+
+local function buildMenu()
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "ChopHub_" .. tostring(math.random(1000, 9999))
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 9999
+	gui.IgnoreGuiInset = true
+	pcall(function()
+		gui.Parent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+	end)
+	if not gui.Parent then
+		gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	end
+
+	local win = Instance.new("Frame")
+	win.Size = UDim2.fromOffset(560, 420)
+	win.Position = UDim2.fromScale(0.5, 0.5)
+	win.AnchorPoint = Vector2.new(0.5, 0.5)
+	win.BackgroundColor3 = T.bg
+	win.BorderSizePixel = 0
+	win.Parent = gui
+	corner(win, 8)
+	stroke(win, T.accent, 1)
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(1, 0, 0, 38)
+	bar.BackgroundColor3 = T.bar
+	bar.BorderSizePixel = 0
+	bar.Parent = win
+	corner(bar, 8)
+	local barFlat = Instance.new("Frame")
+	barFlat.Size = UDim2.new(1, 0, 0, 10)
+	barFlat.Position = UDim2.new(0, 0, 1, -10)
+	barFlat.BackgroundColor3 = T.bar
+	barFlat.BorderSizePixel = 0
+	barFlat.Parent = bar
+
+	local logo = Instance.new("Frame")
+	logo.Size = UDim2.fromOffset(22, 22)
+	logo.Position = UDim2.fromOffset(12, 8)
+	logo.BackgroundColor3 = T.accent
+	logo.BorderSizePixel = 0
+	logo.Parent = bar
+	corner(logo, 6)
+	local li1 = Instance.new("Frame")
+	li1.Size = UDim2.fromOffset(8, 8)
+	li1.Position = UDim2.fromOffset(4, 4)
+	li1.BackgroundColor3 = T.bar
+	li1.BorderSizePixel = 0
+	li1.Parent = logo
+	corner(li1, 2)
+	local li2 = Instance.new("Frame")
+	li2.Size = UDim2.fromOffset(5, 5)
+	li2.Position = UDim2.fromOffset(12, 12)
+	li2.BackgroundColor3 = T.bar
+	li2.BorderSizePixel = 0
+	li2.Parent = logo
+	corner(li2, 2)
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Position = UDim2.fromOffset(44, 5)
+	titleLbl.Size = UDim2.fromOffset(360, 16)
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13
+	titleLbl.TextColor3 = T.text
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Text = "Chop Hub"
+	titleLbl.Parent = bar
+	local subLbl = Instance.new("TextLabel")
+	subLbl.BackgroundTransparency = 1
+	subLbl.Position = UDim2.fromOffset(44, 20)
+	subLbl.Size = UDim2.fromOffset(380, 13)
+	subLbl.Font = Enum.Font.Gotham
+	subLbl.TextSize = 11
+	subLbl.TextColor3 = T.sub
+	subLbl.TextXAlignment = Enum.TextXAlignment.Left
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0001"
+	subLbl.Parent = bar
+
+	local function barBtn(x, glyph)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(26, 26)
+		b.Position = UDim2.new(1, x, 0, 6)
+		b.BackgroundColor3 = T.surf2
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 14
+		b.TextColor3 = T.sub
+		b.Text = glyph
+		b.Parent = bar
+		corner(b, 6)
+		return b
+	end
+	local closeBtn = barBtn(-32, "X")
+	local minBtn = barBtn(-62, "-")
+
+	local body = Instance.new("Frame")
+	body.Size = UDim2.new(1, 0, 1, -38)
+	body.Position = UDim2.fromOffset(0, 38)
+	body.BackgroundTransparency = 1
+	body.Parent = win
+
+	local side = Instance.new("Frame")
+	side.Size = UDim2.new(0, 120, 1, 0)
+	side.BackgroundColor3 = T.side
+	side.BorderSizePixel = 0
+	side.Parent = body
+	local sideCap = Instance.new("TextLabel")
+	sideCap.BackgroundTransparency = 1
+	sideCap.Position = UDim2.fromOffset(16, 12)
+	sideCap.Size = UDim2.fromOffset(90, 12)
+	sideCap.Font = Enum.Font.GothamBold
+	sideCap.TextSize = 10
+	sideCap.TextColor3 = T.dim
+	sideCap.TextXAlignment = Enum.TextXAlignment.Left
+	sideCap.Text = "MENU"
+	sideCap.Parent = side
+	local tabHolder = Instance.new("Frame")
+	tabHolder.Position = UDim2.fromOffset(8, 32)
+	tabHolder.Size = UDim2.new(1, -16, 1, -40)
+	tabHolder.BackgroundTransparency = 1
+	tabHolder.Parent = side
+	local tabLay = Instance.new("UIListLayout")
+	tabLay.Padding = UDim.new(0, 4)
+	tabLay.Parent = tabHolder
+
+	local content = Instance.new("Frame")
+	content.Position = UDim2.fromOffset(120, 0)
+	content.Size = UDim2.new(1, -120, 1, 0)
+	content.BackgroundColor3 = T.bg
+	content.BorderSizePixel = 0
+	content.Parent = body
+
+	local footer = Instance.new("Frame")
+	footer.Size = UDim2.new(1, 0, 0, 26)
+	footer.Position = UDim2.new(0, 0, 1, -26)
+	footer.BackgroundColor3 = T.bar
+	footer.BorderSizePixel = 0
+	footer.Parent = content
+	local fdot = Instance.new("Frame")
+	fdot.Size = UDim2.fromOffset(7, 7)
+	fdot.Position = UDim2.fromOffset(12, 10)
+	fdot.BackgroundColor3 = T.accent
+	fdot.BorderSizePixel = 0
+	fdot.Parent = footer
+	corner(fdot, 4)
+	local statusLbl = Instance.new("TextLabel")
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Position = UDim2.fromOffset(26, 0)
+	statusLbl.Size = UDim2.new(1, -36, 1, 0)
+	statusLbl.Font = Enum.Font.Gotham
+	statusLbl.TextSize = 11
+	statusLbl.TextColor3 = T.sub
+	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	statusLbl.Text = "idle"
+	statusLbl.Parent = footer
+
+	local pageArea = Instance.new("Frame")
+	pageArea.Size = UDim2.new(1, 0, 1, -26)
+	pageArea.BackgroundTransparency = 1
+	pageArea.Parent = content
+
+	local ord = {}
+	local function nextOrd(colv)
+		ord[colv] = (ord[colv] or 0) + 1
+		return ord[colv]
+	end
+	local function addHeader(colv, txt, first)
+		local h = Instance.new("TextLabel")
+		h.Size = UDim2.new(1, 0, 0, first and 16 or 26)
+		h.LayoutOrder = nextOrd(colv)
+		h.BackgroundTransparency = 1
+		h.Font = Enum.Font.GothamBold
+		h.TextSize = 10
+		h.TextColor3 = T.sub
+		h.TextXAlignment = Enum.TextXAlignment.Left
+		h.TextYAlignment = Enum.TextYAlignment.Bottom
+		h.Text = string.upper(txt)
+		h.Parent = colv
+	end
+	local function addCheck(colv, key, label, onChange)
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, 0, 0, 28)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.AutoButtonColor = false
+		row.Text = ""
+		row.Parent = colv
+		local box = Instance.new("Frame")
+		box.Size = UDim2.fromOffset(17, 17)
+		box.Position = UDim2.fromOffset(0, 6)
+		box.BackgroundColor3 = CFG[key] and T.accent or T.surf
+		box.BorderSizePixel = 0
+		box.Parent = row
+		corner(box, 4)
+		local bst = stroke(box, CFG[key] and T.accent or T.line, 1)
+		local tick = Instance.new("TextLabel")
+		tick.BackgroundTransparency = 1
+		tick.Size = UDim2.fromScale(1, 1)
+		tick.Font = Enum.Font.GothamBold
+		tick.TextSize = 12
+		tick.TextColor3 = Color3.fromRGB(255, 255, 255)
+		tick.Text = "✓"
+		tick.Visible = CFG[key] == true
+		tick.Parent = box
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Position = UDim2.fromOffset(27, 0)
+		lbl.Size = UDim2.new(1, -27, 1, 0)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = CFG[key] and T.text or T.sub
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
+		local function render()
+			box.BackgroundColor3 = CFG[key] and T.accent or T.surf
+			bst.Color = CFG[key] and T.accent or T.line
+			tick.Visible = CFG[key] == true
+			lbl.TextColor3 = CFG[key] and T.text or T.sub
+		end
+		row.Activated:Connect(function()
+			CFG[key] = not CFG[key]
+			render()
+			if onChange then
+				pcall(onChange, CFG[key])
+			end
+			saveConfig()
+		end)
+		return render
+	end
+	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 46)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.Parent = colv
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Size = UDim2.new(1, -90, 0, 18)
+		lbl.Position = UDim2.fromOffset(0, 2)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = T.text
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
+		local val = Instance.new("TextLabel")
+		val.BackgroundTransparency = 1
+		val.Size = UDim2.fromOffset(90, 18)
+		val.Position = UDim2.new(1, -90, 0, 2)
+		val.Font = Enum.Font.GothamBold
+		val.TextSize = 12
+		val.TextColor3 = T.accent
+		val.TextXAlignment = Enum.TextXAlignment.Right
+		val.Parent = row
+		local track = Instance.new("Frame")
+		track.Size = UDim2.new(1, 0, 0, 6)
+		track.Position = UDim2.fromOffset(0, 28)
+		track.BackgroundColor3 = T.track
+		track.BorderSizePixel = 0
+		track.Parent = row
+		corner(track, 3)
+		local fill = Instance.new("Frame")
+		fill.BackgroundColor3 = T.accent
+		fill.BorderSizePixel = 0
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.Parent = track
+		corner(fill, 3)
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(12, 12)
+		knob.AnchorPoint = Vector2.new(0.5, 0.5)
+		knob.Position = UDim2.new(0, 0, 0.5, 0)
+		knob.BackgroundColor3 = Color3.fromRGB(245, 248, 252)
+		knob.BorderSizePixel = 0
+		knob.Parent = track
+		corner(knob, 6)
+		local function fmt(v)
+			if step < 1 then
+				return string.format("%.2f%s", v, suffix or "")
+			end
+			if v <= 0 and (suffix == " Qi" or suffix == "Qi") then
+				return "none"
+			end
+			return string.format("%d%s", math.floor(v + 0.5), suffix or "")
+		end
+		local function apply(v)
+			v = math.clamp(v, lo, hi)
+			v = lo + math.floor((v - lo) / step + 0.5) * step
+			v = math.clamp(v, lo, hi)
+			CFG[key] = v
+			local a = (hi > lo) and (v - lo) / (hi - lo) or 0
+			fill.Size = UDim2.new(a, 0, 1, 0)
+			knob.Position = UDim2.new(a, 0, 0.5, 0)
+			val.Text = fmt(v)
+		end
+		apply(CFG[key] or lo)
+		local dragging = false
+		local function fromX(px)
+			local a = math.clamp((px - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+			apply(lo + a * (hi - lo))
+		end
+		track.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				fromX(i.Position.X)
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(i)
+			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				fromX(i.Position.X)
+			end
+		end)
+		UserInputService.InputEnded:Connect(function(i)
+			if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) and dragging then
+				dragging = false
+				if onChange then
+					pcall(onChange, CFG[key])
+				end
+				saveConfig()
+			end
+		end)
+	end
+	local function addButton(colv, label, onClick)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, 0, 0, 32)
+		b.LayoutOrder = nextOrd(colv)
+		b.BackgroundColor3 = T.accent
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 13
+		b.TextColor3 = Color3.fromRGB(8, 14, 20)
+		b.Text = label
+		b.Parent = colv
+		corner(b, 6)
+		b.Activated:Connect(function()
+			pcall(onClick)
+		end)
+		return b
+	end
+	local function addText(colv, txt)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, 0, 0, 20)
+		l.LayoutOrder = nextOrd(colv)
+		l.BackgroundTransparency = 1
+		l.Font = Enum.Font.Gotham
+		l.TextSize = 12
+		l.TextColor3 = T.dim
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.Text = txt
+		l.Parent = colv
+		return l
+	end
+
+	local pages = {}
+	local function makePage(name)
+		local page = Instance.new("Frame")
+		page.Name = name
+		page.Size = UDim2.fromScale(1, 1)
+		page.BackgroundTransparency = 1
+		page.Visible = false
+		page.Parent = pageArea
+		local function makeCol(xScale, xOff, wAdj)
+			local col = Instance.new("ScrollingFrame")
+			col.Size = UDim2.new(0.5, wAdj, 1, -24)
+			col.Position = UDim2.new(xScale, xOff, 0, 14)
+			col.BackgroundTransparency = 1
+			col.BorderSizePixel = 0
+			col.ScrollBarThickness = 3
+			col.ScrollBarImageColor3 = T.line
+			col.CanvasSize = UDim2.new()
+			col.AutomaticCanvasSize = Enum.AutomaticSize.Y
+			col.Parent = page
+			padAll(col, 16, 0, 14, 10)
+			local lay = Instance.new("UIListLayout")
+			lay.Padding = UDim.new(0, 2)
+			lay.SortOrder = Enum.SortOrder.LayoutOrder
+			lay.Parent = col
+			return col
+		end
+		local L = makeCol(0, 0, -16)
+		local R = makeCol(0.5, 8, -24)
+		local divider = Instance.new("Frame")
+		divider.Size = UDim2.new(0, 1, 1, -36)
+		divider.Position = UDim2.new(0.5, 0, 0, 18)
+		divider.BackgroundColor3 = T.line
+		divider.BorderSizePixel = 0
+		divider.Parent = page
+		pages[name] = page
+		return page, L, R
+	end
+
+	local tabBtns = {}
+	local function selectTab(name)
+		for n, p in pairs(pages) do
+			p.Visible = (n == name)
+		end
+		for n, t in pairs(tabBtns) do
+			local on = (n == name)
+			t.bg.BackgroundTransparency = on and 0 or 1
+			t.barI.Visible = on
+			t.lbl.TextColor3 = on and T.text or T.sub
+		end
+	end
+	local function addTab(name)
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(1, 0, 0, 34)
+		holder.BackgroundTransparency = 1
+		holder.LayoutOrder = #tabBtns + 1
+		holder.Parent = tabHolder
+		local bg = Instance.new("TextButton")
+		bg.Size = UDim2.fromScale(1, 1)
+		bg.BackgroundColor3 = T.surf2
+		bg.BackgroundTransparency = 1
+		bg.AutoButtonColor = false
+		bg.Text = ""
+		bg.Parent = holder
+		corner(bg, 6)
+		local barI = Instance.new("Frame")
+		barI.Size = UDim2.fromOffset(3, 16)
+		barI.Position = UDim2.fromOffset(2, 9)
+		barI.BackgroundColor3 = T.accent
+		barI.BorderSizePixel = 0
+		barI.Visible = false
+		barI.Parent = holder
+		corner(barI, 2)
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Position = UDim2.fromOffset(16, 0)
+		lbl.Size = UDim2.new(1, -20, 1, 0)
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 12
+		lbl.TextColor3 = T.sub
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = name
+		lbl.Parent = holder
+		tabBtns[name] = { bg = bg, barI = barI, lbl = lbl }
+		bg.Activated:Connect(function()
+			selectTab(name)
+		end)
+	end
+
+	local function uiNotify(txt)
+		local n = Instance.new("TextLabel")
+		n.AnchorPoint = Vector2.new(0.5, 0)
+		n.Position = UDim2.new(0.5, 0, 0, 6)
+		n.Size = UDim2.fromOffset(300, 30)
+		n.BackgroundColor3 = T.surf2
+		n.BorderSizePixel = 0
+		n.Font = Enum.Font.GothamMedium
+		n.TextSize = 12
+		n.TextColor3 = T.text
+		n.Text = txt
+		n.Parent = gui
+		corner(n, 6)
+		stroke(n, T.accent, 1)
+		task.spawn(function()
+			task.wait(2.4)
+			n:Destroy()
+		end)
+	end
+
+	addTab("MARKET")
+	addTab("CONFIG")
+
+	local _, mL, mR = makePage("MARKET")
+	addHeader(mL, "Auto buy", true)
+	addCheck(mL, "AutoBuy", "Auto buy pets")
+	addCheck(mL, "CelestialOnly", "Celestial only")
+	addCheck(mL, "UsePoints", "Also buy Points listings")
+	addHeader(mL, "Filter")
+	addSlider(mL, "MinQiPerSec", "Min income", 1, 100, 1, " Qi/s")
+	addSlider(mL, "MaxPriceQi", "Max price", 0, 1000, 5, " Qi")
+	addSlider(mL, "ScanInterval", "Scan every", 1, 10, 1, "s")
+
+	addHeader(mR, "Status", true)
+	local sLine = addText(mR, "status: idle")
+	local boughtLine = addText(mR, "bought: 0")
+	local lastLine = addText(mR, "last: none yet")
+	local bestLine = addText(mR, "best seen: --")
+	addHeader(mR, "Wallet")
+	local cashLine = addText(mR, "cash: --")
+	local ptsLine = addText(mR, "points: --")
+	addButton(mR, "Scan now", function()
+		if not CFG.AutoBuy then
+			uiNotify("turn Auto buy on first")
+		else
+			uiNotify("scanning the market")
+		end
+	end)
+
+	local _, cL, cR = makePage("CONFIG")
+	addHeader(cL, "Interface", true)
+	addButton(cL, "Accent: " .. (CFG.Theme == "turquoise" and "Turquoise" or "Blue"), function()
+		CFG.Theme = (CFG.Theme == "turquoise") and "eulen" or "turquoise"
+		saveConfig()
+		uiNotify("accent saved — re-execute to apply")
+	end)
+	addButton(cL, "Save config", function()
+		saveConfig()
+		uiNotify("config saved")
+	end)
+	addHeader(cL, "Menu")
+	addText(cL, "Toggle menu: Right Ctrl")
+	addText(cL, "Drag the title bar to move")
+	addHeader(cR, "Game link", true)
+	local linkLine = addText(cR, "")
+	linkLine.Text = "market: " .. (marketReady() and "linked" or "MISSING")
+	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
+	addText(cR, "qi = 10^18  ·  10 qi/s = 1e19")
+	addText(cR, "build: b0001")
+
+	selectTab("MARKET")
+
+	-- drag
+	do
+		local dragging, dragStart, startPos = false, nil, nil
+		bar.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				dragStart = i.Position
+				startPos = win.Position
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(i)
+			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				local d = i.Position - dragStart
+				win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end)
+		UserInputService.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
+			end
+		end)
+	end
+
+	local collapsed = false
+	minBtn.Activated:Connect(function()
+		collapsed = not collapsed
+		body.Visible = not collapsed
+		win.Size = collapsed and UDim2.fromOffset(560, 38) or UDim2.fromOffset(560, 420)
+	end)
+	closeBtn.Activated:Connect(function()
+		win.Visible = false
+		uiNotify("Right Ctrl to reopen")
+	end)
+	table.insert(connections, UserInputService.InputBegan:Connect(function(i, gpe)
+		if not gpe and i.KeyCode == CFG.HideKey then
+			win.Visible = not win.Visible
+		end
+	end))
+
+	-- live status refresher
+	task.spawn(function()
+		while running and gui.Parent do
+			task.wait(0.3)
+			statusLbl.Text = tostring(stats.status)
+			sLine.Text = "status: " .. tostring(stats.status)
+			boughtLine.Text = "bought: " .. tostring(stats.bought)
+			lastLine.Text = "last: " .. tostring(stats.lastBuy)
+			bestLine.Text = "best seen: " .. tostring(stats.lastSeen)
+			cashLine.Text = "cash: " .. formatCash(have("Cash"))
+			ptsLine.Text = "points: " .. formatCash(have("Points"))
+		end
+	end)
+
+	return gui
+end
+
+local theGui = buildMenu()
+
+-- ============================ teardown ============================
+_G.__ChopHub = {
+	destroy = function()
+		running = false
+		for _, c in ipairs(connections) do
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		if theGui then
+			pcall(function()
+				theGui:Destroy()
+			end)
+		end
+		_G.__ChopHub = nil
+	end,
+	CFG = CFG,
+}
