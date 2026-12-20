@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0029
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0030
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -292,6 +292,7 @@ local CFG = {
 	AutoBuyMelon = false, -- Fruit tab: buy Zero-G Melon
 	MelonMaxPoints = 10, -- melon buy trigger, in Points
 	LogToFile = false, -- also append the log to ChopHub_log.txt (executor workspace folder)
+	PetPages = 3, -- pet market pages per tier per pass (page 1 = newest/cheapest)
 	SnipeRate = 2, -- fruit buy checks per second (buy allowance is 6/s total)
 	SnipeStacks = 4, -- how many of the cheapest stacks per fruit to keep checking
 	ScanInterval = 0, -- pause between sweeps per scanner (0 = back-to-back)
@@ -767,7 +768,17 @@ local function sweep()
 			local res = marketList(kind, currency, tier, 1)
 			if res and res.ok and type(res.entries) == "table" then
 				handleEntries(res.entries, currency, acc)
-				local pages = math.min((type(res.pages) == "number" and res.pages) or 1, 50)
+				-- only the first PetPages pages: page 1 is where new/cheap listings land, and a full
+				-- Celestial crawl (17 pages, ~1 read per 2.2s) took ~40s per pass
+				local pages = math.min((type(res.pages) == "number" and res.pages) or 1, CFG.PetPages or 3)
+				local peek = {}
+				for i = 1, math.min(4, #res.entries) do
+					local en = res.entries[i]
+					if type(en) == "table" then
+						table.insert(peek, tostring(en.Price) .. "P")
+					end
+				end
+				logLine("    ", tier, "page 1 order:", table.concat(peek, ", "), "· of", tostring(res.pages), "pages")
 				if pages > 1 then
 					local left = pages - 1
 					for pg = 2, pages do
@@ -1135,7 +1146,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0029"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0030"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1604,6 +1615,7 @@ local function buildMenu()
 	addCheck(mL, "AutoBuyMelon", "Auto buy Zero-G Melon")
 	addSlider(mL, "MelonMaxPoints", "Melon max", 1, 10000, 1, " P", nil, nil, true)
 	addSlider(mL, "SnipeRate", "Snipe speed", 0.5, 4, 0.5, "/s")
+	addSlider(mL, "PetPages", "Pet pages", 1, 20, 1, "")
 	addSlider(mL, "SnipeStacks", "Stacks watched", 1, 10, 1, "")
 	addHeader(mL, "Speed")
 	addSlider(mL, "ScanInterval", "Scan delay", 0, 5, 0.05, "s", nil, function(v)
@@ -1778,7 +1790,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0029")
+	addText(cR, "build: b0030")
 
 	selectTab("MARKET")
 
