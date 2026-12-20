@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0031
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0032
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -292,7 +292,7 @@ local CFG = {
 	AutoBuyMelon = false, -- Fruit tab: buy Zero-G Melon
 	MelonMaxPoints = 10, -- melon buy trigger, in Points
 	LogToFile = false, -- also append the log to ChopHub_log.txt (executor workspace folder)
-	PetPages = 3, -- pet market pages per tier per pass (page 1 = newest/cheapest)
+	PetPages = 20, -- safety ceiling; pages are cheapest-first and scanning stops past Max price
 	SnipeRate = 2, -- fruit buy checks per second (buy allowance is 6/s total)
 	SnipeStacks = 4, -- how many of the cheapest stacks per fruit to keep checking
 	ScanInterval = 0, -- pause between sweeps per scanner (0 = back-to-back)
@@ -775,9 +775,23 @@ local function sweep()
 			local res = marketList(kind, currency, tier, 1)
 			if res and res.ok and type(res.entries) == "table" then
 				handleEntries(res.entries, currency, acc)
-				-- only the first PetPages pages: page 1 is where new/cheap listings land, and a full
-				-- Celestial crawl (17 pages, ~1 read per 2.2s) took ~40s per pass
-				local pages = math.min((type(res.pages) == "number" and res.pages) or 1, CFG.PetPages or 3)
+				-- Pet pages are sorted cheapest-first (live log: page 1 = 10P, 10P, 12P, 13P ...).
+				-- So read pages in order and stop at the first page whose priciest listing is over
+				-- Max price: that covers every pet you'd pay for and nothing past it.
+				-- PetPages is only a safety ceiling now.
+				local function topPrice(entries)
+					local hi = 0
+					for _, en in ipairs(entries) do
+						local p = type(en) == "table" and tonumber(en.Price) or nil
+						if p and p > hi then
+							hi = p
+						end
+					end
+					return hi
+				end
+				local totalPages = (type(res.pages) == "number" and res.pages) or 1
+				local ceiling = math.min(totalPages, CFG.PetPages or 20)
+				local cap = CFG.MaxPricePoints or 0
 				local peek = {}
 				for i = 1, math.min(4, #res.entries) do
 					local en = res.entries[i]
@@ -785,23 +799,18 @@ local function sweep()
 						table.insert(peek, tostring(en.Price) .. "P")
 					end
 				end
-				logLine("[PET]", tier, "page 1 order:", table.concat(peek, ", "), "· of", tostring(res.pages), "pages")
-				if pages > 1 then
-					local left = pages - 1
-					for pg = 2, pages do
-						task.spawn(function()
-							local r2 = marketList(kind, currency, tier, pg)
-							if r2 and r2.ok and type(r2.entries) == "table" then
-								handleEntries(r2.entries, currency, acc)
-							end
-							left = left - 1
-						end)
+				local lastTop = topPrice(res.entries)
+				local pg = 1
+				while pg < ceiling and (cap <= 0 or lastTop <= cap) and running and CFG.AutoBuy do
+					pg = pg + 1
+					local r2 = marketList(kind, currency, tier, pg)
+					if not (r2 and r2.ok and type(r2.entries) == "table") or #r2.entries == 0 then
+						break
 					end
-					local t0 = os.clock()
-					while left > 0 and os.clock() - t0 < 5 do
-						task.wait()
-					end
+					handleEntries(r2.entries, currency, acc)
+					lastTop = topPrice(r2.entries)
 				end
+				logLine("[PET]", tier, "read", pg, "of", totalPages, "pages · prices", table.concat(peek, ", "), "... up to", lastTop .. "P", "· cap", cap .. "P")
 			elseif res and res.code then
 				stats.listErr = tostring(res.code)
 			end
@@ -1168,7 +1177,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0031"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0032"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1332,7 +1341,8 @@ local function buildMenu()
 		row.Parent = colv
 		local lbl = Instance.new("TextLabel")
 		lbl.BackgroundTransparency = 1
-		lbl.Size = UDim2.new(1, -116, 0, 18)
+		lbl.Size = UDim2.new(1, editable and -92 or -116, 0, 18)
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
 		lbl.Position = UDim2.fromOffset(0, 2)
 		lbl.Font = Enum.Font.Gotham
 		lbl.TextSize = 13
@@ -1344,8 +1354,8 @@ local function buildMenu()
 		if editable then
 			-- typable value box, kept in sync with the slider
 			val = Instance.new("TextBox")
-			val.Size = UDim2.fromOffset(112, 20)
-			val.Position = UDim2.new(1, -112, 0, 1)
+			val.Size = UDim2.fromOffset(86, 20)
+			val.Position = UDim2.new(1, -86, 0, 1)
 			val.BackgroundColor3 = T.surf
 			val.BorderSizePixel = 0
 			val.ClearTextOnFocus = false
@@ -1358,8 +1368,8 @@ local function buildMenu()
 			corner(val, 4)
 			stroke(val, T.line, 1)
 			local vpad = Instance.new("UIPadding")
-			vpad.PaddingRight = UDim.new(0, 8)
-			vpad.PaddingLeft = UDim.new(0, 8)
+			vpad.PaddingRight = UDim.new(0, 6)
+			vpad.PaddingLeft = UDim.new(0, 6)
 			vpad.Parent = val
 		else
 			val = Instance.new("TextLabel")
@@ -1640,7 +1650,7 @@ local function buildMenu()
 	addCheck(mL, "AutoBuyMelon", "Auto buy Zero-G Melon")
 	addSlider(mL, "MelonMaxPoints", "Melon max", 1, 10000, 1, " P", nil, nil, true)
 	addSlider(mL, "SnipeRate", "Snipe speed", 0.5, 4, 0.5, "/s")
-	addSlider(mL, "PetPages", "Pet pages", 1, 20, 1, "")
+	addSlider(mL, "PetPages", "Max pet pages", 1, 30, 1, "")
 	addSlider(mL, "SnipeStacks", "Stacks watched", 1, 10, 1, "")
 	addHeader(mL, "Speed")
 	addSlider(mL, "ScanInterval", "Scan delay", 0, 5, 0.05, "s", nil, function(v)
@@ -1876,7 +1886,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0031")
+	addText(cR, "build: b0032")
 
 	selectTab("MARKET")
 
