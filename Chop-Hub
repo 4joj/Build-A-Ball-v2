@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0016
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0017
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -745,7 +745,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0016"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0017"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1223,7 +1223,7 @@ local function buildMenu()
 	local boughtLine = addText(mR, "bought: 0")
 	local lastLine = addText(mR, "last: none yet")
 	local bestLine = addText(mR, "best seen: --")
-	local berryLine = addText(mR, "berries: 0 · cheapest: --")
+	local berryLine = addText(mR, "berry: --")
 	addHeader(mR, "Wallet")
 	local ptsLine = addText(mR, "points: --")
 	local cashLine = addText(mR, "cash: --")
@@ -1268,7 +1268,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0016")
+	addText(cR, "build: b0017")
 
 	selectTab("MARKET")
 
@@ -1320,7 +1320,7 @@ local function buildMenu()
 			boughtLine.Text = "bought: " .. tostring(stats.bought)
 			lastLine.Text = "last: " .. tostring(stats.lastBuy)
 			bestLine.Text = "best seen: " .. tostring(stats.lastSeen)
-			berryLine.Text = "berries: " .. tostring(stats.berries) .. " · cheapest: " .. tostring(stats.berryLow)
+			berryLine.Text = string.format("berry: buy at ≤%d P · market now %s · got %d", CFG.BerryMaxPoints or 0, tostring(stats.berryLow), stats.berries)
 			cashLine.Text = "cash: " .. formatCash(have("Cash"))
 			chopLine.Text = "chop: " .. tostring(farm.chop)
 			giftLine.Text = "gift: " .. tostring(farm.gift)
