@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0030
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0031
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -163,7 +163,7 @@ end
 -- Every market call, the server's raw answer (incl. its field names) and every buy
 -- decision goes here. LOG tab shows it; Copy puts it on your clipboard.
 local LOG_FILE = "ChopHub_log.txt"
-local LOGS = { lines = {}, max = 400, dirty = false, toFile = false }
+local LOGS = { lines = {}, max = 1000, dirty = false, toFile = false, verbose = true, filter = "ALL" }
 
 local function logLine(...)
 	local n = select("#", ...)
@@ -223,7 +223,7 @@ local function marketList(kind, currency, tier, page)
 	local ok, res = pcall(function()
 		return MarketRemote:InvokeServer("list", kind, currency, tier, page)
 	end)
-	logLine("READ", "list(" .. argStr(kind, currency, tier, page) .. ")", math.floor((os.clock() - t0) * 1000) .. "ms", "->", ok and dumpT(res) or ("threw: " .. tostring(res)))
+	logLine("[NET] READ", "list(" .. argStr(kind, currency, tier, page) .. ")", math.floor((os.clock() - t0) * 1000) .. "ms", "->", ok and dumpT(res) or ("threw: " .. tostring(res)))
 	if ok and type(res) == "table" then
 		return res
 	end
@@ -232,7 +232,7 @@ end
 
 local function marketCall(isBuy, action, ...)
 	if not marketReady() then
-		logLine("SKIP", action, "market not ready")
+		logLine("[NET] SKIP", action, "market not ready")
 		return nil
 	end
 	local w0 = os.clock()
@@ -247,14 +247,14 @@ local function marketCall(isBuy, action, ...)
 	end)
 	local ms = math.floor((os.clock() - t0) * 1000)
 	if not ok then
-		logLine("ERR ", action .. "(" .. argStr(...) .. ")", "threw:", res)
+		logLine("[ERR] net", action .. "(" .. argStr(...) .. ")", "threw:", res)
 		return nil
 	end
 	if isBuy == "quiet" then
 		return type(res) == "table" and res or nil
 	end
 	logLine(
-		(isBuy == true) and "BUY " or "READ",
+		(isBuy == true) and "[NET] BUY " or "[NET] READ",
 		action .. "(" .. argStr(...) .. ")",
 		ms .. "ms",
 		waited > 0.5 and string.format("(queued %.1fs)", waited) or "",
@@ -339,7 +339,7 @@ local function loadConfig()
 end
 loadConfig()
 LOGS.toFile = CFG.LogToFile == true
-logLine("Chop Hub loaded", "market=" .. tostring(MarketRemote ~= nil), "config=" .. tostring(PetCfg ~= nil), "shared=" .. tostring(SharedCfg ~= nil), "points=" .. tostring(LocalPlayer:GetAttribute("TimePoints")))
+logLine("[SET] Chop Hub loaded", "market=" .. tostring(MarketRemote ~= nil), "config=" .. tostring(PetCfg ~= nil), "shared=" .. tostring(SharedCfg ~= nil), "points=" .. tostring(LocalPlayer:GetAttribute("TimePoints")))
 
 local stats = {
 	status = "idle",
@@ -429,11 +429,14 @@ local function tryBuy(entry, currency, cap)
 		price = 0
 	end
 	if cap > 0 and price > cap then
+		logLine("[PET] skip", tostring(entry.Name), tostring(entry.Tier), price .. "P", "over max price", cap .. "P")
 		return "overCap"
 	end
 	if price > have(currency) then
+		logLine("[PET] skip", tostring(entry.Name), price .. "P", "can't afford (have " .. tostring(have(currency)) .. ")")
 		return "poor"
 	end
+	logLine("[PET] BUYING", tostring(entry.Name), tostring(entry.Tier), tostring(entry.Mutation or ""), price .. "P", formatCash(entryIncome(entry)) .. "/s")
 	-- claim the id BEFORE yielding on the invoke so parallel scanners can't double-buy it
 	tried[entry.Id] = os.clock() + 30
 	local res, code
@@ -445,6 +448,7 @@ local function tryBuy(entry, currency, cap)
 		end
 		task.wait(0.25)
 	end
+	logLine("[PET] result", tostring(entry.Name), "->", tostring(code))
 	if code == "Bought" or code == "Inbox" or code == "Refunded" then
 		stats.bought = stats.bought + 1
 		stats.lastBuy = string.format("%s (%s) %s/s", tostring(entry.Name), tostring(entry.Tier), formatCash(entryIncome(entry)))
@@ -526,7 +530,7 @@ local function refreshStacks(fr, currency)
 			p.keys[k] = e
 		end
 	end
-	logLine("    ", fr.name, "stack list ok:", #res.groups, "stacks, tracking cheapest", n)
+	logLine("[FRUIT]", fr.name, "stack list ok:", #res.groups, "stacks, tracking cheapest", n)
 end
 
 local function pickTargets(fr)
@@ -581,7 +585,7 @@ local function offersFallback(fr, key, e, currency, cap)
 			-- the whole fruit is down server-side (game's own menu gets Later too): pause it
 			p.laterUntil = os.clock() + 8
 			st.last = "server busy for " .. fr.name .. " (Later) · pausing 8s"
-			logLine("    ", fr.name, "market busy server-side — pausing this fruit 8s")
+			logLine("[FRUIT]", fr.name, "market busy server-side — pausing this fruit 8s")
 		else
 			st.last = label .. ": listings " .. tostring(res and res.code or "no answer")
 		end
@@ -598,7 +602,7 @@ local function offersFallback(fr, key, e, currency, cap)
 		e.price = cheapest
 		e.at = os.clock()
 	end
-	logLine("    ", fr.name, label, "listings:", #res.entries, "· cheapest", tostring(cheapest), "P")
+	logLine("[FRUIT]", fr.name, label, "listings:", #res.entries, "· cheapest", tostring(cheapest), "P")
 	local boughtAny = false
 	-- cheapest first, so a race we can win is tried before the server re-prices anything
 	local cand = {}
@@ -644,7 +648,7 @@ local function offersFallback(fr, key, e, currency, cap)
 		end
 	end
 	if #cand > 0 then
-		logLine("    ", fr.name, label, "race:", won, "won ·", lost, "gone ·", locked, "locked by others")
+		logLine("[FRUIT]", fr.name, label, "race:", won, "won ·", lost, "gone ·", locked, "locked by others")
 	end
 	if not boughtAny then
 		st.last = label .. " listings · cheapest " .. tostring(cheapest or "?") .. " P"
@@ -665,10 +669,13 @@ local function snipeOnce(fr, key, e, currency, cap)
 	local p = probe[fr.name]
 	p.probes = p.probes + 1
 	local label = e.mut or key
+	if LOGS.verbose then
+		logLine("[FRUIT] check", fr.name, label, "≤" .. cap, "->", code, r and r.Lowest and ("live " .. tostring(r.Lowest)) or "")
+	end
 	if code == "Bought" or code == "Inbox" then
 		local paid = r and tonumber(r.Price) or cap
 		countBuy(fr, label, paid)
-		logLine("BUY ", fr.name, label, key, "-> BOUGHT", dumpT(r))
+		logLine("[FRUIT] BOUGHT", fr.name, label, key, dumpT(r))
 		return true
 	elseif code == "Later" then
 		-- stack-level buy refused while the server rebuilds; go through the listings instead
@@ -677,7 +684,7 @@ local function snipeOnce(fr, key, e, currency, cap)
 		local nl = r and tonumber(r.Lowest)
 		if nl then
 			if e.price ~= nl then
-				logLine("    ", fr.name, label, "live price", nl, "P")
+				logLine("[FRUIT]", fr.name, label, "live price", nl, "P")
 			end
 			e.price = nl
 			e.at = os.clock()
@@ -691,11 +698,11 @@ local function snipeOnce(fr, key, e, currency, cap)
 		st.last = label .. " empty · " .. p.probes .. " checks"
 	elseif code == "Busy" then
 		st.last = "Busy — lower Snipe speed"
-		logLine("    ", fr.name, "Busy on snipe — over the call allowance")
+		logLine("[FRUIT]", fr.name, "Busy on snipe — over the call allowance")
 		task.wait(1)
 	else
 		st.last = "snipe: " .. tostring(code)
-		logLine("    ", fr.name, label, key, "->", dumpT(r))
+		logLine("[FRUIT]", fr.name, label, key, "->", dumpT(r))
 	end
 	return false
 end
@@ -737,7 +744,7 @@ local function fruitLoop(fr)
 				stats.fruit[fr.name].low = low and (tostring(low) .. " P") or "?"
 			end)
 			if not okL then
-				logLine("ERR  sniper", fr.name, errL)
+				logLine("[ERR] sniper", fr.name, errL)
 				task.wait(1)
 			end
 			task.wait()
@@ -778,7 +785,7 @@ local function sweep()
 						table.insert(peek, tostring(en.Price) .. "P")
 					end
 				end
-				logLine("    ", tier, "page 1 order:", table.concat(peek, ", "), "· of", tostring(res.pages), "pages")
+				logLine("[PET]", tier, "page 1 order:", table.concat(peek, ", "), "· of", tostring(res.pages), "pages")
 				if pages > 1 then
 					local left = pages - 1
 					for pg = 2, pages do
@@ -808,13 +815,14 @@ local workersOn = {}
 
 local function startWorker(id)
 	workersOn[id] = true
-	logLine("scanner started", "pets=" .. tostring(CFG.AutoBuy), "berry=" .. tostring(CFG.AutoBuyBerry), "melon=" .. tostring(CFG.AutoBuyMelon))
+	logLine("[PET] scanner started", "pets=" .. tostring(CFG.AutoBuy), "berry=" .. tostring(CFG.AutoBuyBerry), "melon=" .. tostring(CFG.AutoBuyMelon))
 	task.spawn(function()
 		task.wait((id - 1) * 0.07) -- stagger so scanners don't all hit at once
 		while running and CFG.AutoBuy and marketReady() and id <= 1 do
 			local acc = sweep()
 			sweeps = sweeps + 1
 			stats.scanned = acc.seen
+			logLine("[PET] pass done:", acc.seen, "listings checked · best", acc.best > 0 and (acc.bestName .. " " .. formatCash(acc.best) .. "/s") or "--", "· need ≥" .. formatCash(10 ^ (CFG.MinIncomeExp or 20)) .. "/s")
 			if acc.best > 0 then
 				stats.lastSeen = string.format("%s %s/s", acc.bestName, formatCash(acc.best))
 			end
@@ -892,7 +900,7 @@ local function installSpy()
 				if SPY.on and self == MarketRemote and not isMe() then
 					local args = { ... }
 					local res = table.pack(original(self, ...))
-					logLine("GAME", tostring(args[1]) .. "(" .. argStr(select(2, ...)) .. ")", "->", dumpT(res[1]))
+					logLine("[GAME]", tostring(args[1]) .. "(" .. argStr(select(2, ...)) .. ")", "->", dumpT(res[1]))
 					return table.unpack(res, 1, res.n)
 				end
 				return original(self, ...)
@@ -906,6 +914,20 @@ end
 
 -- ============================ farm ============================
 local farm = { chop = "off", gift = "--" }
+local farmSeen = { chop = nil, gift = nil }
+task.spawn(function()
+	while running do
+		task.wait(0.5)
+		if farm.chop ~= farmSeen.chop then
+			farmSeen.chop = farm.chop
+			logLine("[FARM] chop:", farm.chop)
+		end
+		if farm.gift ~= farmSeen.gift then
+			farmSeen.gift = farm.gift
+			logLine("[FARM] gift:", farm.gift)
+		end
+	end
+end)
 
 local function equipAxe(char)
 	local hum = char:FindFirstChildOfClass("Humanoid")
@@ -1146,7 +1168,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0030"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0031"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1293,6 +1315,7 @@ local function buildMenu()
 		end
 		row.Activated:Connect(function()
 			CFG[key] = not CFG[key]
+			logLine("[SET]", key, "=", tostring(CFG[key]))
 			render()
 			if onChange then
 				pcall(onChange, CFG[key])
@@ -1409,6 +1432,7 @@ local function buildMenu()
 		UserInputService.InputEnded:Connect(function(i)
 			if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) and dragging then
 				dragging = false
+				logLine("[SET]", key, "=", tostring(CFG[key]), "(" .. val.Text .. ")")
 				if onChange then
 					pcall(onChange, CFG[key])
 				end
@@ -1426,6 +1450,7 @@ local function buildMenu()
 				end
 				if num then
 					apply(num)
+					logLine("[SET]", key, "=", tostring(CFG[key]), "(typed " .. tostring(num) .. ")")
 					if onChange then
 						pcall(onChange, CFG[key])
 					end
@@ -1717,10 +1742,10 @@ local function buildMenu()
 				return
 			end
 			SPY.on = true
-			logLine("spy ON — open the Market > Fruit tab now")
+			logLine("[SET] spy ON — open the Market > Fruit tab now")
 		else
 			SPY.on = false
-			logLine("spy OFF")
+			logLine("[SET] spy OFF")
 		end
 		b.Text = SPY.on and "Spy: ON" or "Spy: OFF"
 	end)
@@ -1729,9 +1754,59 @@ local function buildMenu()
 		autoScroll = not autoScroll
 		b.Text = autoScroll and "Follow: ON" or "Follow: OFF"
 	end)
+	-- second row: category filter + verbose
+	local logBar2 = Instance.new("Frame")
+	logBar2.Size = UDim2.new(1, -32, 0, 30)
+	logBar2.Position = UDim2.fromOffset(16, 46)
+	logBar2.BackgroundTransparency = 1
+	logBar2.Parent = logPage
+	local barLay2 = Instance.new("UIListLayout")
+	barLay2.FillDirection = Enum.FillDirection.Horizontal
+	barLay2.Padding = UDim.new(0, 8)
+	barLay2.Parent = logBar2
+	local function logBtn2(txt, w, fn)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(w, 28)
+		b.BackgroundColor3 = T.surf2
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = T.text
+		b.Text = txt
+		b.Parent = logBar2
+		corner(b, 6)
+		stroke(b, T.line, 1)
+		b.Activated:Connect(function()
+			pcall(fn, b)
+		end)
+		return b
+	end
+	local FILTERS = { "ALL", "FRUIT", "PET", "FARM", "NET", "GAME", "SET", "ERR" }
+	local filterIdx = 1
+	logBtn2("Show: ALL", 110, function(b)
+		filterIdx = filterIdx % #FILTERS + 1
+		LOGS.filter = FILTERS[filterIdx]
+		b.Text = "Show: " .. LOGS.filter
+		LOGS.dirty = true
+	end)
+	logBtn2(LOGS.verbose and "Verbose: ON" or "Verbose: OFF", 110, function(b)
+		LOGS.verbose = not LOGS.verbose
+		b.Text = LOGS.verbose and "Verbose: ON" or "Verbose: OFF"
+		logLine("[SET] verbose =", tostring(LOGS.verbose))
+	end)
+	local countLbl = Instance.new("TextLabel")
+	countLbl.Size = UDim2.fromOffset(150, 28)
+	countLbl.BackgroundTransparency = 1
+	countLbl.Font = Enum.Font.Gotham
+	countLbl.TextSize = 11
+	countLbl.TextColor3 = T.dim
+	countLbl.TextXAlignment = Enum.TextXAlignment.Left
+	countLbl.Text = ""
+	countLbl.Parent = logBar2
+
 	local logBox = Instance.new("ScrollingFrame")
-	logBox.Size = UDim2.new(1, -32, 1, -56)
-	logBox.Position = UDim2.fromOffset(16, 48)
+	logBox.Size = UDim2.new(1, -32, 1, -90)
+	logBox.Position = UDim2.fromOffset(16, 82)
 	logBox.BackgroundColor3 = T.bar
 	logBox.BorderSizePixel = 0
 	logBox.ScrollBarThickness = 4
@@ -1758,9 +1833,20 @@ local function buildMenu()
 			task.wait(0.5)
 			if LOGS.dirty and logPage.Visible then
 				LOGS.dirty = false
-				-- show the newest 60 lines on screen (tall labels stop drawing); Copy grabs all 400
-				local from = math.max(1, #LOGS.lines - 59)
-				logText.Text = table.concat(LOGS.lines, "\n", from, #LOGS.lines)
+				-- show the newest 60 matching lines (tall labels stop drawing); Copy grabs all 1000
+				local view = {}
+				local tag = "[" .. LOGS.filter .. "]"
+				for i = #LOGS.lines, 1, -1 do
+					local ln = LOGS.lines[i]
+					if LOGS.filter == "ALL" or string.find(ln, tag, 1, true) then
+						table.insert(view, 1, ln)
+						if #view >= 60 then
+							break
+						end
+					end
+				end
+				logText.Text = table.concat(view, "\n")
+				countLbl.Text = #LOGS.lines .. " lines kept"
 				if autoScroll then
 					task.defer(function()
 						logBox.CanvasPosition = Vector2.new(0, math.max(0, logBox.AbsoluteCanvasSize.Y - logBox.AbsoluteSize.Y))
@@ -1790,7 +1876,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0030")
+	addText(cR, "build: b0031")
 
 	selectTab("MARKET")
 
