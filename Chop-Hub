@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0002
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0003
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -37,6 +37,16 @@ local PetCfg = nil
 pcall(function()
 	PetCfg = require(EggGame:FindFirstChild("Config"))
 end)
+
+-- Shared.Config.Market.CashOff decides the market currency. On this game it's
+-- true, so pets are bought with Points (playtime points = TimePoints), not Cash.
+local SharedCfg = nil
+pcall(function()
+	SharedCfg = require(ReplicatedStorage:WaitForChild("Shared", 10):WaitForChild("Config"))
+end)
+local function marketCashOff()
+	return SharedCfg and SharedCfg.Market and SharedCfg.Market.CashOff == true
+end
 
 local QI = 1e18 -- "Qi" suffix = 10^18 in the game's number formatter
 
@@ -114,9 +124,8 @@ end
 local CFG = {
 	AutoBuy = false,
 	CelestialOnly = true,
-	UsePoints = true, -- also scan/buy listings priced in Points
-	MinQiPerSec = 10, -- buy only pets over this many qi/s
-	MaxPriceExp = 0, -- spend cap as a power of 10 (<=2 means no cap); real cap = 10^MaxPriceExp
+	MinQiPerSec = 10, -- buy only pets over this many qi/s (qi = income/sec)
+	MaxPriceExp = 0, -- spend cap in Points as a power of 10 (<=2 = no cap); real cap = 10^MaxPriceExp
 	ScanInterval = 3,
 
 	Theme = "eulen",
@@ -183,11 +192,12 @@ local function tiersToScan()
 	return t
 end
 
+-- the market's real currencies: Points-only when CashOff (this game), else both
 local function currenciesToScan()
-	if CFG.UsePoints then
-		return { "Cash", "Points" }
+	if marketCashOff() then
+		return { "Points" }
 	end
-	return { "Cash" }
+	return { "Cash", "Points" }
 end
 
 local function qualifies(entry)
@@ -411,7 +421,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0002"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0003"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -804,16 +814,17 @@ local function buildMenu()
 	addHeader(mL, "Auto buy", true)
 	addCheck(mL, "AutoBuy", "Auto buy pets")
 	addCheck(mL, "CelestialOnly", "Celestial only")
-	addCheck(mL, "UsePoints", "Also buy Points listings")
-	addHeader(mL, "Filter")
+	addHeader(mL, "Filter — income (qi/s)")
+	-- qi/s = how much the pet earns per second (the game's petIncome)
 	addSlider(mL, "MinQiPerSec", "Min income", 1, 100, 1, " Qi/s")
-	-- spend cap: slider picks a power of 10, shown in the game's own currency format.
-	-- far-left tick = no cap; otherwise buy only when price <= 10^exp.
+	addHeader(mL, "Filter — spend (points)")
+	-- spend cap in Points (playtime points). Slider picks a power of 10, shown in
+	-- the game's own number format. far-left tick = no cap.
 	addSlider(mL, "MaxPriceExp", "Max price", 2, 45, 0.25, "", nil, function(v)
 		if v <= 2.001 then
 			return "no cap"
 		end
-		return "under " .. formatCash(10 ^ v)
+		return "under " .. formatCash(10 ^ v) .. " P"
 	end)
 	addSlider(mL, "ScanInterval", "Scan every", 1, 10, 1, "s")
 
@@ -823,8 +834,8 @@ local function buildMenu()
 	local lastLine = addText(mR, "last: none yet")
 	local bestLine = addText(mR, "best seen: --")
 	addHeader(mR, "Wallet")
-	local cashLine = addText(mR, "cash: --")
 	local ptsLine = addText(mR, "points: --")
+	local cashLine = addText(mR, "cash: --")
 	addButton(mR, "Scan now", function()
 		if not CFG.AutoBuy then
 			uiNotify("turn Auto buy on first")
@@ -851,8 +862,9 @@ local function buildMenu()
 	local linkLine = addText(cR, "")
 	linkLine.Text = "market: " .. (marketReady() and "linked" or "MISSING")
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
-	addText(cR, "qi = 10^18  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0002")
+	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
+	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
+	addText(cR, "build: b0003")
 
 	selectTab("MARKET")
 
