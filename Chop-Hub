@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0020
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0021
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -150,6 +150,62 @@ local function takeToken(isBuy)
 	return false
 end
 
+-- ============================ log ============================
+-- Every market call, the server's raw answer (incl. its field names) and every buy
+-- decision goes here. LOG tab shows it; Copy puts it on your clipboard.
+local LOG_FILE = "ChopHub_log.txt"
+local LOGS = { lines = {}, max = 400, dirty = false, toFile = false }
+
+local function logLine(...)
+	local n = select("#", ...)
+	local parts = {}
+	for i = 1, n do
+		parts[i] = tostring((select(i, ...)))
+	end
+	local line = os.date("%H:%M:%S") .. "  " .. table.concat(parts, " ")
+	table.insert(LOGS.lines, line)
+	if #LOGS.lines > LOGS.max then
+		table.remove(LOGS.lines, 1)
+	end
+	LOGS.dirty = true
+	if LOGS.toFile and typeof(appendfile) == "function" then
+		pcall(appendfile, LOG_FILE, line .. "\n")
+	end
+end
+
+-- short, safe dump of a table: its keys, and scalar values
+local function dumpT(t)
+	if type(t) ~= "table" then
+		return tostring(t)
+	end
+	local out, n = {}, 0
+	for k, v in pairs(t) do
+		n = n + 1
+		if n > 14 then
+			table.insert(out, "+more")
+			break
+		end
+		if type(v) == "table" then
+			local cnt = 0
+			for _ in pairs(v) do
+				cnt = cnt + 1
+			end
+			table.insert(out, tostring(k) .. "=[" .. cnt .. "]")
+		else
+			table.insert(out, tostring(k) .. "=" .. tostring(v))
+		end
+	end
+	return "{" .. table.concat(out, " ") .. "}"
+end
+
+local function argStr(...)
+	local a = {}
+	for i = 1, select("#", ...) do
+		a[i] = tostring((select(i, ...)))
+	end
+	return table.concat(a, ", ")
+end
+
 local function marketList(kind, currency, tier, page)
 	if not marketReady() or not takeToken(false) then
 		return nil
@@ -164,14 +220,34 @@ local function marketList(kind, currency, tier, page)
 end
 
 local function marketCall(isBuy, action, ...)
-	if not marketReady() or not takeToken(isBuy) then
+	if not marketReady() then
+		logLine("SKIP", action, "market not ready")
 		return nil
 	end
+	local w0 = os.clock()
+	if not takeToken(isBuy) then
+		return nil
+	end
+	local waited = os.clock() - w0
 	local args = table.pack(...)
+	local t0 = os.clock()
 	local ok, res = pcall(function()
 		return MarketRemote:InvokeServer(action, table.unpack(args, 1, args.n))
 	end)
-	if ok and type(res) == "table" then
+	local ms = math.floor((os.clock() - t0) * 1000)
+	if not ok then
+		logLine("ERR ", action .. "(" .. argStr(...) .. ")", "threw:", res)
+		return nil
+	end
+	logLine(
+		isBuy and "BUY " or "READ",
+		action .. "(" .. argStr(...) .. ")",
+		ms .. "ms",
+		waited > 0.5 and string.format("(queued %.1fs)", waited) or "",
+		"->",
+		dumpT(res)
+	)
+	if type(res) == "table" then
 		return res
 	end
 	return nil
@@ -201,6 +277,7 @@ local CFG = {
 	BerryMaxPoints = 10, -- buy the moment one is listed at or under this many Points
 	AutoBuyMelon = false, -- Fruit tab: buy Zero-G Melon
 	MelonMaxPoints = 10, -- melon buy trigger, in Points
+	LogToFile = false, -- also append the log to ChopHub_log.txt (executor workspace folder)
 	ScanInterval = 0, -- pause between sweeps per scanner (0 = back-to-back)
 
 	AutoChop = false,
@@ -244,6 +321,8 @@ local function loadConfig()
 	end)
 end
 loadConfig()
+LOGS.toFile = CFG.LogToFile == true
+logLine("Chop Hub loaded", "market=" .. tostring(MarketRemote ~= nil), "config=" .. tostring(PetCfg ~= nil), "shared=" .. tostring(SharedCfg ~= nil), "points=" .. tostring(LocalPlayer:GetAttribute("TimePoints")))
 
 local stats = {
 	status = "idle",
@@ -390,13 +469,34 @@ local function fruitPass(fr)
 		local res = marketCall(false, "groups", "Fruit", currency, fr.name, true)
 		if res == nil then
 			stats.fruit[fr.name].last = "groups: no answer"
+			logLine("    ", fr.name, "groups gave no answer")
 		elseif res.code == "Later" then
 			stats.fruit[fr.name].last = "groups: Later"
 		elseif res and res.ok and type(res.groups) == "table" then
-			for _, g in ipairs(res.groups) do
+			logLine("    ", fr.name, #res.groups, "stacks · cap", cap, "· points", have(currency))
+			for gi, g in ipairs(res.groups) do
+				if gi == 1 then
+					logLine("    first stack raw:", dumpT(g))
+				end
+				if type(g) ~= "table" or g.Key == nil then
+					logLine("    stack skipped: no Key field", dumpT(g))
+				end
 				if type(g) == "table" and g.Key ~= nil then
 					local glow = tonumber(g.Lowest)
 					local avail = (tonumber(g.Count) or 0) - (tonumber(g.Mine) or 0)
+					local why
+					if not glow then
+						why = "no Lowest"
+					elseif avail <= 0 then
+						why = "none available"
+					elseif glow > cap then
+						why = "over cap"
+					elseif glow > have(currency) then
+						why = "can't afford"
+					else
+						why = "BUYING"
+					end
+					logLine("    stack", tostring(g.Mutation or "Normal"), "low=" .. tostring(g.Lowest), "count=" .. tostring(g.Count), "mine=" .. tostring(g.Mine), "->", why)
 					if glow and avail > 0 and (low == nil or glow < low) then
 						low = glow
 					end
@@ -494,6 +594,7 @@ local workersOn = {}
 
 local function startWorker(id)
 	workersOn[id] = true
+	logLine("scanner started", "pets=" .. tostring(CFG.AutoBuy), "berry=" .. tostring(CFG.AutoBuyBerry), "melon=" .. tostring(CFG.AutoBuyMelon))
 	task.spawn(function()
 		task.wait((id - 1) * 0.07) -- stagger so scanners don't all hit at once
 		while running and marketActive() and marketReady() and id <= 1 do
@@ -792,7 +893,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0020"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0021"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1224,6 +1325,7 @@ local function buildMenu()
 
 	addTab("MARKET")
 	addTab("FARM")
+	addTab("LOG")
 	addTab("CONFIG")
 
 	local _, mL, mR = makePage("MARKET")
@@ -1300,6 +1402,104 @@ local function buildMenu()
 	addText(fR, "radius limits it to your zone —")
 	addText(fR, "keep it small to stay put")
 
+	-- LOG page: full width, buttons on top, monospace scroll box
+	local logPage = Instance.new("Frame")
+	logPage.Name = "LOG"
+	logPage.Size = UDim2.fromScale(1, 1)
+	logPage.BackgroundTransparency = 1
+	logPage.Visible = false
+	logPage.Parent = pageArea
+	pages["LOG"] = logPage
+	local logBar = Instance.new("Frame")
+	logBar.Size = UDim2.new(1, -32, 0, 30)
+	logBar.Position = UDim2.fromOffset(16, 12)
+	logBar.BackgroundTransparency = 1
+	logBar.Parent = logPage
+	local barLay = Instance.new("UIListLayout")
+	barLay.FillDirection = Enum.FillDirection.Horizontal
+	barLay.Padding = UDim.new(0, 8)
+	barLay.Parent = logBar
+	local function logBtn(txt, w, fn)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(w, 28)
+		b.BackgroundColor3 = T.accent
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = Color3.fromRGB(8, 14, 20)
+		b.Text = txt
+		b.Parent = logBar
+		corner(b, 6)
+		b.Activated:Connect(function()
+			pcall(fn, b)
+		end)
+		return b
+	end
+	logBtn("Copy log", 90, function()
+		if typeof(setclipboard) == "function" then
+			setclipboard(table.concat(LOGS.lines, "\n"))
+			uiNotify("log copied — paste it to me")
+		else
+			uiNotify("no setclipboard — use File: ON")
+		end
+	end)
+	logBtn("Clear", 64, function()
+		table.clear(LOGS.lines)
+		LOGS.dirty = true
+	end)
+	logBtn(LOGS.toFile and "File: ON" or "File: OFF", 84, function(b)
+		CFG.LogToFile = not CFG.LogToFile
+		LOGS.toFile = CFG.LogToFile
+		b.Text = LOGS.toFile and "File: ON" or "File: OFF"
+		saveConfig()
+		uiNotify(LOGS.toFile and ("logging to " .. LOG_FILE) or "file logging off")
+	end)
+	local autoScroll = true
+	logBtn("Follow: ON", 90, function(b)
+		autoScroll = not autoScroll
+		b.Text = autoScroll and "Follow: ON" or "Follow: OFF"
+	end)
+	local logBox = Instance.new("ScrollingFrame")
+	logBox.Size = UDim2.new(1, -32, 1, -56)
+	logBox.Position = UDim2.fromOffset(16, 48)
+	logBox.BackgroundColor3 = T.bar
+	logBox.BorderSizePixel = 0
+	logBox.ScrollBarThickness = 4
+	logBox.ScrollBarImageColor3 = T.line
+	logBox.CanvasSize = UDim2.new()
+	logBox.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	logBox.Parent = logPage
+	corner(logBox, 6)
+	padAll(logBox, 8, 6, 8, 6)
+	local logText = Instance.new("TextLabel")
+	logText.Size = UDim2.new(1, 0, 0, 0)
+	logText.AutomaticSize = Enum.AutomaticSize.Y
+	logText.BackgroundTransparency = 1
+	logText.Font = Enum.Font.Code
+	logText.TextSize = 11
+	logText.TextColor3 = T.sub
+	logText.TextXAlignment = Enum.TextXAlignment.Left
+	logText.TextYAlignment = Enum.TextYAlignment.Top
+	logText.TextWrapped = true
+	logText.Text = ""
+	logText.Parent = logBox
+	task.spawn(function()
+		while running and gui.Parent do
+			task.wait(0.5)
+			if LOGS.dirty and logPage.Visible then
+				LOGS.dirty = false
+				-- show the newest 150 lines on screen; Copy grabs all 400
+				local from = math.max(1, #LOGS.lines - 149)
+				logText.Text = table.concat(LOGS.lines, "\n", from, #LOGS.lines)
+				if autoScroll then
+					task.defer(function()
+						logBox.CanvasPosition = Vector2.new(0, math.max(0, logBox.AbsoluteCanvasSize.Y - logBox.AbsoluteSize.Y))
+					end)
+				end
+			end
+		end
+	end)
+
 	local _, cL, cR = makePage("CONFIG")
 	addHeader(cL, "Interface", true)
 	addButton(cL, "Accent: " .. (CFG.Theme == "turquoise" and "Turquoise" or "Blue"), function()
@@ -1320,7 +1520,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0020")
+	addText(cR, "build: b0021")
 
 	selectTab("MARKET")
 
