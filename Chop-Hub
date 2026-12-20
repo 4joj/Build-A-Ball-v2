@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0009
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0010
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -133,7 +133,7 @@ local CFG = {
 	IncludeCosmic = false, -- also accept Cosmic (the tier above Celestial), when CelestialOnly
 	MinIncomeExp = 20, -- min pet income as a power of 10 (/sec). 20 = 100 Qi, 23 = 100 Sx (Qi=1e18, Sx=1e21)
 	MaxPricePoints = 2500, -- spend cap in playtime Points (0 = no cap). Points are scarce, small numbers.
-	ScanInterval = 3,
+	ScanInterval = 1, -- seconds between market sweeps (0.25 min)
 
 	AutoChop = false,
 	AutoEquipAxe = true,
@@ -255,7 +255,7 @@ end
 
 task.spawn(function()
 	while running do
-		task.wait(math.max(1, CFG.ScanInterval))
+		task.wait(math.max(0.25, CFG.ScanInterval))
 		if not CFG.AutoBuy then
 			stats.status = "paused"
 		elseif not marketReady() then
@@ -554,7 +554,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0009"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0010"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -998,7 +998,7 @@ local function buildMenu()
 	-- spend cap in playtime Points. Points are scarce (small numbers), so this is a
 	-- plain linear slider 1..10000, with a typable value box kept in sync.
 	addSlider(mL, "MaxPricePoints", "Max price", 1, 10000, 1, " P", nil, nil, true)
-	addSlider(mL, "ScanInterval", "Scan every", 1, 10, 1, "s")
+	addSlider(mL, "ScanInterval", "Scan every", 0.25, 10, 0.25, "s")
 
 	addHeader(mR, "Status", true)
 	local sLine = addText(mR, "status: idle")
@@ -1049,7 +1049,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0009")
+	addText(cR, "build: b0010")
 
 	selectTab("MARKET")
 
