@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0033
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0034
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -466,7 +466,16 @@ local function handleEntries(entries, currency, acc)
 			if inc > acc.best then
 				acc.best = inc
 				acc.bestName = tostring(entry.Name)
+				acc.bestPrice = math.floor(tonumber(entry.Price) or 0)
 				acc.bestRaw = entry
+			end
+			local capNow = CFG.MaxPricePoints or 0
+			local price = tonumber(entry.Price) or math.huge
+			if (capNow <= 0 or price <= capNow) and inc > acc.capBest then
+				acc.capBest = inc
+				acc.capName = tostring(entry.Name)
+				acc.capPrice = math.floor(tonumber(entry.Price) or 0)
+				acc.capRaw = entry
 			end
 			if ok then
 				local r = tryBuy(entry, currency, CFG.MaxPricePoints or 0)
@@ -760,7 +769,7 @@ end
 -- one pass over the market. page 1 first (tells us page count), then every other
 -- page requested at the same time instead of one after another.
 local function sweep()
-	local acc = { seen = 0, best = 0, bestName = "--" }
+	local acc = { seen = 0, best = 0, bestName = "--", bestPrice = 0, capBest = 0, capName = "--", capPrice = 0 }
 	local jobs = {}
 	if CFG.AutoBuy then
 		for _, tier in ipairs(tiersToScan()) do
@@ -832,20 +841,28 @@ local function startWorker(id)
 			local acc = sweep()
 			sweeps = sweeps + 1
 			stats.scanned = acc.seen
-			logLine("[PET] pass done:", acc.seen, "listings checked · best", acc.best > 0 and (acc.bestName .. " " .. formatCash(acc.best) .. "/s") or "--", "· need ≥" .. formatCash(10 ^ (CFG.MinIncomeExp or 20)) .. "/s")
-			if acc.best > 0 then
-				stats.lastSeen = string.format("%s %s/s", acc.bestName, formatCash(acc.best))
+			local capP = CFG.MaxPricePoints or 0
+			local capTag = capP > 0 and ("≤" .. capP .. "P") or "any price"
+			local inCap = acc.capBest > 0 and string.format("%s %s/s @%dP", acc.capName, formatCash(acc.capBest), acc.capPrice) or "--"
+			local overall = ""
+			if acc.best > acc.capBest then
+				overall = string.format(" · over cap: %s %s/s @%dP", acc.bestName, formatCash(acc.best), acc.bestPrice)
 			end
-			if acc.bestRaw then
-				-- raw fields of the best listing + the exact petIncome inputs, to diff against
-				-- what the game's own market row shows for the same pet
-				local e = acc.bestRaw
+			logLine("[PET] pass done:", acc.seen, "listings checked · best " .. capTag .. ": " .. inCap .. overall, "· need ≥" .. formatCash(10 ^ (CFG.MinIncomeExp or 20)) .. "/s")
+			if acc.capBest > 0 then
+				stats.lastSeen = string.format("%s %s/s @%dP", acc.capName, formatCash(acc.capBest), acc.capPrice)
+			else
+				stats.lastSeen = "-- (nothing " .. capTag .. ")"
+			end
+			if acc.capRaw and LOGS.verbose then
+				-- raw fields of the best in-cap listing + the exact petIncome inputs
+				local e = acc.capRaw
 				logLine(
 					"[PET] best raw:",
 					dumpT(e),
 					"· petIncome(" .. tostring(e.Tier) .. ", " .. tostring(e.Mutation) .. ", " .. tostring(e.Giant) .. ", " .. tostring(e.Name) .. ")",
 					"=",
-					string.format("%.4g", acc.best)
+					string.format("%.4g", acc.capBest)
 				)
 			end
 			if CFG.ScanInterval > 0 then
@@ -1190,7 +1207,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0033"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0034"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1677,7 +1694,7 @@ local function buildMenu()
 	local sLine = addText(mR, "speed: --")
 	local boughtLine = addText(mR, "bought: 0")
 	local lastLine = addText(mR, "last: none yet")
-	local bestLine = addText(mR, "best seen: --")
+	local bestLine = addText(mR, "best ≤cap: --")
 	local berryLine = addText(mR, "berry: --")
 	local berryLast = addText(mR, "   --")
 	local melonLine = addText(mR, "melon: --")
@@ -1899,7 +1916,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0033")
+	addText(cR, "build: b0034")
 
 	selectTab("MARKET")
 
@@ -1950,7 +1967,7 @@ local function buildMenu()
 			sLine.Text = string.format("speed: %.1f calls/s", stats.rate or 0)
 			boughtLine.Text = "bought: " .. tostring(stats.bought)
 			lastLine.Text = "last: " .. tostring(stats.lastBuy)
-			bestLine.Text = "best seen: " .. tostring(stats.lastSeen)
+			bestLine.Text = "best ≤cap: " .. tostring(stats.lastSeen)
 			local sb, sm = stats.fruit["Quantum Berry"], stats.fruit["Zero-G Melon"]
 			berryLine.Text = string.format("berry ≤%d · live %s · got %d", CFG.BerryMaxPoints or 0, tostring(sb.low), sb.got)
 			berryLast.Text = "   " .. tostring(sb.last)
