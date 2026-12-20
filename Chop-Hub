@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0028
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0029
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -485,7 +485,7 @@ end
 local NORMAL_KEY = "0.0000"
 local probe = {}
 for _, fr in ipairs(FRUITS) do
-	probe[fr.name] = { keys = { [NORMAL_KEY] = { mut = "Normal" } }, groupsAt = 0, probes = 0 }
+	probe[fr.name] = { keys = { [NORMAL_KEY] = { mut = "Normal" } }, groupsAt = 0, probes = 0, laterUntil = 0, offersAt = 0 }
 end
 
 local function snipeCurrency()
@@ -568,13 +568,22 @@ end
 local function offersFallback(fr, key, e, currency, cap)
 	local st = stats.fruit[fr.name]
 	local label = e.mut or key
-	if os.clock() - (e.offersAt or 0) < 6 then
-		return false -- don't burn the read allowance re-opening the same stack
+	local p = probe[fr.name]
+	if os.clock() - (e.offersAt or 0) < 6 or os.clock() - p.offersAt < 3 then
+		return false -- one listings look per stack per 6s, per fruit per 3s
 	end
 	e.offersAt = os.clock()
+	p.offersAt = os.clock()
 	local res = marketCall("hi", "offers", "Fruit", currency, fr.name, key, 1)
 	if not (res and res.ok and type(res.entries) == "table") then
-		st.last = label .. ": busy, listings " .. tostring(res and res.code or "no answer")
+		if res and res.code == "Later" then
+			-- the whole fruit is down server-side (game's own menu gets Later too): pause it
+			p.laterUntil = os.clock() + 8
+			st.last = "server busy for " .. fr.name .. " (Later) · pausing 8s"
+			logLine("    ", fr.name, "market busy server-side — pausing this fruit 8s")
+		else
+			st.last = label .. ": listings " .. tostring(res and res.code or "no answer")
+		end
 		return false
 	end
 	local cheapest = nil
@@ -690,37 +699,31 @@ local function snipeOnce(fr, key, e, currency, cap)
 	return false
 end
 
-task.spawn(function()
+-- one independent sniper per fruit, so a fruit the server is choking on can't starve another
+local function fruitLoop(fr)
+	local p = probe[fr.name]
 	while running do
-		local any = false
-		for _, fr in ipairs(FRUITS) do
-			if running and CFG[fr.on] and marketReady() then
-				any = true
+		if not (CFG[fr.on] and marketReady()) then
+			task.wait(0.5)
+		elseif os.clock() < p.laterUntil then
+			task.wait(0.25)
+		else
+			local okL, errL = pcall(function()
 				local cap = CFG[fr.cap] or 0
 				local currency = snipeCurrency()
-				local p = probe[fr.name]
 				if os.clock() - p.groupsAt > 12 then
 					p.groupsAt = os.clock()
 					task.spawn(refreshStacks, fr, currency) -- read-gated; doesn't hold up snipes
 				end
 				for _, t in ipairs(pickTargets(fr)) do
-					if not (running and CFG[fr.on]) then
+					if not (running and CFG[fr.on]) or os.clock() < p.laterUntil then
 						break
 					end
-					local okS, bought = pcall(snipeOnce, fr, t.k, t.e, currency, cap)
-					if not okS then
-						logLine("ERR  sniper:", bought)
-						bought = false
-						task.wait(1)
-					end
+					local bought = snipeOnce(fr, t.k, t.e, currency, cap)
 					local drain = 0
 					while bought and CFG[fr.on] and drain < 25 do -- more at <= cap in this stack: keep taking
 						drain = drain + 1
-						local okD, res2 = pcall(snipeOnce, fr, t.k, t.e, currency, cap)
-						bought = okD and res2
-						if not okD then
-							logLine("ERR  sniper:", res2)
-						end
+						bought = snipeOnce(fr, t.k, t.e, currency, cap)
 					end
 					task.wait(1 / math.max(0.25, CFG.SnipeRate))
 				end
@@ -731,15 +734,19 @@ task.spawn(function()
 					end
 				end
 				stats.fruit[fr.name].low = low and (tostring(low) .. " P") or "?"
+			end)
+			if not okL then
+				logLine("ERR  sniper", fr.name, errL)
+				task.wait(1)
 			end
-		end
-		if any then
 			task.wait()
-		else
-			task.wait(0.5)
 		end
 	end
-end)
+end
+
+for _, fr in ipairs(FRUITS) do
+	task.spawn(fruitLoop, fr)
+end
 
 -- one pass over the market. page 1 first (tells us page count), then every other
 -- page requested at the same time instead of one after another.
@@ -1128,7 +1135,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0028"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0029"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1771,7 +1778,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0028")
+	addText(cR, "build: b0029")
 
 	selectTab("MARKET")
 
