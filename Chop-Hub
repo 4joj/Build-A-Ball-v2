@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0023
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0024
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -241,6 +241,9 @@ local function marketCall(isBuy, action, ...)
 		logLine("ERR ", action .. "(" .. argStr(...) .. ")", "threw:", res)
 		return nil
 	end
+	if isBuy == "quiet" then
+		return type(res) == "table" and res or nil
+	end
 	logLine(
 		isBuy and "BUY " or "READ",
 		action .. "(" .. argStr(...) .. ")",
@@ -280,6 +283,8 @@ local CFG = {
 	AutoBuyMelon = false, -- Fruit tab: buy Zero-G Melon
 	MelonMaxPoints = 10, -- melon buy trigger, in Points
 	LogToFile = false, -- also append the log to ChopHub_log.txt (executor workspace folder)
+	SnipeRate = 2, -- fruit buy checks per second (buy allowance is 6/s total)
+	SnipeStacks = 4, -- how many of the cheapest stacks per fruit to keep checking
 	ScanInterval = 0, -- pause between sweeps per scanner (0 = back-to-back)
 
 	AutoChop = false,
@@ -459,106 +464,170 @@ local function handleEntries(entries, currency, acc)
 	end
 end
 
--- Fruit snipe: read the stacks for one fruit, and for any stack whose cheapest unit
--- is at or under the cap, keep calling buyCheapest until the server says gone/over cap.
-local function fruitPass(fr)
-	local cap = CFG[fr.cap] or 0
-	local low = nil
-	for _, currency in ipairs(currenciesToScan()) do
-		if not (running and CFG[fr.on]) then
-			break
-		end
-		local res = marketCall(false, "groups", "Fruit", currency, fr.name, true)
-		-- MarketGroups.fetchGroups: on code "Later" the game waits 1.1s and asks again.
-		-- Server builds a stack list on demand; the first ask warms it, the retry gets data.
-		local tries = 0
-		while res and res.code == "Later" and tries < 3 and running and CFG[fr.on] do
-			tries = tries + 1
-			task.wait(1.1)
-			res = marketCall(false, "groups", "Fruit", currency, fr.name, true)
-		end
-		if res == nil then
-			stats.fruit[fr.name].last = "groups: no answer"
-			logLine("    ", fr.name, "groups gave no answer")
-		elseif res.code == "Later" then
-			stats.fruit[fr.name].last = "groups: Later"
-		elseif res and res.ok and type(res.groups) == "table" then
-			logLine("    ", fr.name, #res.groups, "stacks · cap", cap, "· points", have(currency))
-			for gi, g in ipairs(res.groups) do
-				if gi == 1 then
-					logLine("    first stack raw:", dumpT(g))
-				end
-				if type(g) ~= "table" or g.Key == nil then
-					logLine("    stack skipped: no Key field", dumpT(g))
-				end
-				if type(g) == "table" and g.Key ~= nil then
-					local glow = tonumber(g.Lowest)
-					local avail = (tonumber(g.Count) or 0) - (tonumber(g.Mine) or 0)
-					local why
-					if not glow then
-						why = "no Lowest"
-					elseif avail <= 0 then
-						why = "none available"
-					elseif glow > cap then
-						why = "over cap"
-					elseif glow > have(currency) then
-						why = "can't afford"
-					else
-						why = "BUYING"
-					end
-					logLine("    stack", tostring(g.Mutation or "Normal"), "low=" .. tostring(g.Lowest), "count=" .. tostring(g.Count), "mine=" .. tostring(g.Mine), "->", why)
-					if glow and avail > 0 and (low == nil or glow < low) then
-						low = glow
-					end
-					if glow and avail > 0 and glow <= cap and glow > have(currency) then
-						stats.fruit[fr.name].last = "need more points"
-					end
-					local tries = 0
-					while CFG[fr.on] and avail > 0 and glow and glow <= cap and glow <= have(currency) and tries < 25 do
-						tries = tries + 1
-						local r, code
-						for _ = 1, 4 do
-							-- same as MarketGroups.buyGroup: pass the stack price we saw, not our cap
-							r = marketCall(true, "buyCheapest", "Fruit", currency, fr.name, g.Key, glow)
-							code = r and r.code or "nil"
-							if code ~= "Busy" then
-								break
-							end
-							task.wait(0.25)
-						end
-						stats.fruit[fr.name].last = "buy: " .. tostring(code)
-						if code == "Bought" or code == "Inbox" then
-							avail = avail - 1
-							local st = stats.fruit[fr.name]
-							st.got = st.got + 1
-							stats.bought = stats.bought + 1
-							local paid = r and tonumber(r.Price) or glow
-							local mut = (type(g.Mutation) == "string" and g.Mutation ~= "Normal") and (" " .. g.Mutation) or ""
-							stats.lastBuy = string.format("%s%s for %s P", fr.name, mut, tostring(paid))
-							stats.status = "bought " .. fr.name
-							stats.boughtAt = os.clock()
-						else
-							break -- PriceUp / Gone / poor: nothing more at our price in this stack
-						end
-					end
-				end
+-- Fruit sniper.
+-- The stack list (groups) is cached server-side ~10s, so its Lowest is often a listing that
+-- already sold (live log: list said 10, buyCheapest answered Gone / PriceUp Lowest=12,44,38,15).
+-- buyCheapest checks LIVE listings and its last arg is a MAX price, so we ask it directly and
+-- repeatedly for the cheapest few stacks: it buys only if one is really at <= cap right now,
+-- otherwise answers PriceUp (with the true Lowest) and costs nothing. Those are buy calls, so
+-- they ride the 6/s call allowance, not the 1-per-2s read allowance.
+-- Stack keys encode the mutation, not the fruit (log: 0.0000 Normal, b.0000 Wet, c.0000 Electric,
+-- d.0000 Chocolate, q.0000 Bloom), so Normal 0.0000 is seeded even while a fruit's list is broken.
+local NORMAL_KEY = "0.0000"
+local probe = {}
+for _, fr in ipairs(FRUITS) do
+	probe[fr.name] = { keys = { [NORMAL_KEY] = { mut = "Normal" } }, groupsAt = 0, probes = 0 }
+end
+
+local function snipeCurrency()
+	local list = currenciesToScan()
+	return list[#list] -- "Points" (the market is Points-only on this game)
+end
+
+local function refreshStacks(fr, currency)
+	local p = probe[fr.name]
+	local res = marketCall(false, "groups", "Fruit", currency, fr.name, true)
+	local st = stats.fruit[fr.name]
+	if not res then
+		st.last = "list: no answer (sniping known stacks)"
+		return
+	end
+	if not res.ok then
+		st.last = "list: " .. tostring(res.code) .. " (sniping known stacks)"
+		return
+	end
+	if type(res.groups) ~= "table" then
+		return
+	end
+	local n = 0
+	for _, g in ipairs(res.groups) do
+		if type(g) == "table" and g.Key ~= nil then
+			n = n + 1
+			if n > 60 then
+				break -- list is cheapest-first; deep stacks won't drop to the cap
 			end
-		else
-			stats.fruit[fr.name].last = "groups: " .. tostring(res.code or "not ok")
+			local k = tostring(g.Key)
+			local e = p.keys[k] or {}
+			e.mut = tostring(g.Mutation or "Normal")
+			-- list price is cached/stale; only use it if we haven't heard a live price lately
+			if e.price == nil or os.clock() - (e.at or 0) > 15 then
+				e.price = tonumber(g.Lowest)
+			end
+			p.keys[k] = e
 		end
 	end
-	stats.fruit[fr.name].low = low and (tostring(low) .. " P") or "none listed"
+	logLine("    ", fr.name, "stack list ok:", #res.groups, "stacks, tracking cheapest", n)
 end
+
+local function pickTargets(fr)
+	local list = {}
+	for k, e in pairs(probe[fr.name].keys) do
+		table.insert(list, { k = k, e = e })
+	end
+	table.sort(list, function(x, y)
+		return (x.e.price or -1) < (y.e.price or -1) -- unknown price first, then cheapest
+	end)
+	local out = {}
+	for i = 1, math.min(#list, CFG.SnipeStacks) do
+		out[i] = list[i]
+	end
+	return out
+end
+
+local function snipeOnce(fr, key, e, currency, cap)
+	local st = stats.fruit[fr.name]
+	if cap > have(currency) then
+		st.last = "need more points"
+		return false
+	end
+	local r = marketCall("quiet", "buyCheapest", "Fruit", currency, fr.name, key, cap)
+	local code = r and r.code or "nil"
+	local p = probe[fr.name]
+	p.probes = p.probes + 1
+	local label = e.mut or key
+	if code == "Bought" or code == "Inbox" then
+		st.got = st.got + 1
+		stats.bought = stats.bought + 1
+		local paid = r and tonumber(r.Price) or cap
+		stats.lastBuy = string.format("%s %s for %s P", fr.name, label, tostring(paid))
+		stats.status = "bought " .. fr.name
+		stats.boughtAt = os.clock()
+		st.last = "BOUGHT " .. label .. " @ " .. tostring(paid) .. " P"
+		logLine("BUY ", fr.name, label, key, "-> BOUGHT", dumpT(r))
+		return true
+	elseif code == "PriceUp" then
+		local nl = r and tonumber(r.Lowest)
+		if nl then
+			if e.price ~= nl then
+				logLine("    ", fr.name, label, "live price", nl, "P")
+			end
+			e.price = nl
+			e.at = os.clock()
+		end
+		st.last = label .. " live " .. tostring(nl or "?") .. " P · " .. p.probes .. " checks"
+	elseif code == "Gone" then
+		if e.price == nil then
+			e.price = cap
+		end
+		e.at = os.clock()
+		st.last = label .. " empty · " .. p.probes .. " checks"
+	elseif code == "Busy" then
+		st.last = "Busy — lower Snipe speed"
+		logLine("    ", fr.name, "Busy on snipe — over the call allowance")
+		task.wait(1)
+	else
+		st.last = "snipe: " .. tostring(code)
+		logLine("    ", fr.name, label, key, "->", dumpT(r))
+	end
+	return false
+end
+
+task.spawn(function()
+	while running do
+		local any = false
+		for _, fr in ipairs(FRUITS) do
+			if running and CFG[fr.on] and marketReady() then
+				any = true
+				local cap = CFG[fr.cap] or 0
+				local currency = snipeCurrency()
+				local p = probe[fr.name]
+				if os.clock() - p.groupsAt > 12 then
+					p.groupsAt = os.clock()
+					task.spawn(refreshStacks, fr, currency) -- read-gated; doesn't hold up snipes
+				end
+				for _, t in ipairs(pickTargets(fr)) do
+					if not (running and CFG[fr.on]) then
+						break
+					end
+					local bought = snipeOnce(fr, t.k, t.e, currency, cap)
+					local drain = 0
+					while bought and CFG[fr.on] and drain < 25 do -- more at <= cap in this stack: keep taking
+						drain = drain + 1
+						bought = snipeOnce(fr, t.k, t.e, currency, cap)
+					end
+					task.wait(1 / math.max(0.25, CFG.SnipeRate))
+				end
+				local low = nil
+				for _, e in pairs(p.keys) do
+					if e.price and (low == nil or e.price < low) then
+						low = e.price
+					end
+				end
+				stats.fruit[fr.name].low = low and (tostring(low) .. " P") or "?"
+			end
+		end
+		if any then
+			task.wait()
+		else
+			task.wait(0.5)
+		end
+	end
+end)
 
 -- one pass over the market. page 1 first (tells us page count), then every other
 -- page requested at the same time instead of one after another.
 local function sweep()
 	local acc = { seen = 0, best = 0, bestName = "--" }
-	for _, fr in ipairs(FRUITS) do
-		if CFG[fr.on] then
-			fruitPass(fr)
-		end
-	end
 	local jobs = {}
 	if CFG.AutoBuy then
 		for _, tier in ipairs(tiersToScan()) do
@@ -607,7 +676,7 @@ local function startWorker(id)
 	logLine("scanner started", "pets=" .. tostring(CFG.AutoBuy), "berry=" .. tostring(CFG.AutoBuyBerry), "melon=" .. tostring(CFG.AutoBuyMelon))
 	task.spawn(function()
 		task.wait((id - 1) * 0.07) -- stagger so scanners don't all hit at once
-		while running and marketActive() and marketReady() and id <= 1 do
+		while running and CFG.AutoBuy and marketReady() and id <= 1 do
 			local acc = sweep()
 			sweeps = sweeps + 1
 			stats.scanned = acc.seen
@@ -636,7 +705,7 @@ task.spawn(function()
 			stats.status = "market remote not found"
 		else
 			for id = 1, 1 do
-				if not workersOn[id] then
+				if CFG.AutoBuy and not workersOn[id] then
 					startWorker(id)
 				end
 			end
@@ -942,7 +1011,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0023"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0024"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -1410,6 +1479,8 @@ local function buildMenu()
 	addSlider(mL, "BerryMaxPoints", "Berry max", 1, 10000, 1, " P", nil, nil, true)
 	addCheck(mL, "AutoBuyMelon", "Auto buy Zero-G Melon")
 	addSlider(mL, "MelonMaxPoints", "Melon max", 1, 10000, 1, " P", nil, nil, true)
+	addSlider(mL, "SnipeRate", "Snipe speed", 0.5, 4, 0.5, "/s")
+	addSlider(mL, "SnipeStacks", "Stacks watched", 1, 10, 1, "")
 	addHeader(mL, "Speed")
 	addSlider(mL, "ScanInterval", "Scan delay", 0, 5, 0.05, "s", nil, function(v)
 		if v <= 0 then
@@ -1583,7 +1654,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0023")
+	addText(cR, "build: b0024")
 
 	selectTab("MARKET")
 
@@ -1636,9 +1707,9 @@ local function buildMenu()
 			lastLine.Text = "last: " .. tostring(stats.lastBuy)
 			bestLine.Text = "best seen: " .. tostring(stats.lastSeen)
 			local sb, sm = stats.fruit["Quantum Berry"], stats.fruit["Zero-G Melon"]
-			berryLine.Text = string.format("berry ≤%d · now %s · got %d", CFG.BerryMaxPoints or 0, tostring(sb.low), sb.got)
+			berryLine.Text = string.format("berry ≤%d · live %s · got %d", CFG.BerryMaxPoints or 0, tostring(sb.low), sb.got)
 			berryLast.Text = "   " .. tostring(sb.last)
-			melonLine.Text = string.format("melon ≤%d · now %s · got %d", CFG.MelonMaxPoints or 0, tostring(sm.low), sm.got)
+			melonLine.Text = string.format("melon ≤%d · live %s · got %d", CFG.MelonMaxPoints or 0, tostring(sm.low), sm.got)
 			melonLast.Text = "   " .. tostring(sm.last)
 			cashLine.Text = "cash: " .. formatCash(have("Cash"))
 			chopLine.Text = "chop: " .. tostring(farm.chop)
