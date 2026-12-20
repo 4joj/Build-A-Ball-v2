@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0011
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0012
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -100,8 +100,36 @@ local function have(currency)
 	return 0
 end
 
+-- Server limit: Shared.Config.Market.CallsPerSecond (6 on this build). Every list
+-- AND buy counts. Go over it and the server answers code "Busy" (buys included).
+-- One token bucket for all calls, run 1 under the cap, and scans always leave one
+-- token spare so a buy never waits behind them.
+local function callCap()
+	local c = SharedCfg and SharedCfg.Market and SharedCfg.Market.CallsPerSecond
+	if type(c) == "number" and c > 1 then
+		return c - 1
+	end
+	return 5
+end
+local bucket = { tokens = 0, at = os.clock(), calls = 0 }
+local function takeToken(isBuy)
+	local rate = callCap()
+	while running do
+		local now = os.clock()
+		bucket.tokens = math.min(rate, bucket.tokens + (now - bucket.at) * rate)
+		bucket.at = now
+		if bucket.tokens >= (isBuy and 1 or 2) then
+			bucket.tokens = bucket.tokens - 1
+			bucket.calls = bucket.calls + 1
+			return true
+		end
+		task.wait(0.02)
+	end
+	return false
+end
+
 local function marketList(kind, currency, tier, page)
-	if not marketReady() then
+	if not marketReady() or not takeToken(false) then
 		return nil
 	end
 	local ok, res = pcall(function()
@@ -114,7 +142,7 @@ local function marketList(kind, currency, tier, page)
 end
 
 local function marketBuy(id, currency, price)
-	if not marketReady() then
+	if not marketReady() or not takeToken(true) then
 		return nil
 	end
 	local ok, res = pcall(function()
@@ -131,10 +159,9 @@ local CFG = {
 	AutoBuy = false,
 	CelestialOnly = true, -- restrict to top tier(s); off = any tier
 	IncludeCosmic = false, -- also accept Cosmic (the tier above Celestial), when CelestialOnly
-	MinIncomeExp = 20, -- min pet income as a power of 10 (/sec). 20 = 100 Qi, 23 = 100 Sx (Qi=1e18, Sx=1e21)
+	MinIncomeExp = 15, -- min pet income as a power of 10 (/sec). 12 = 1 T, 15 = 1 Qa, 18 = 1 Qi, 21 = 1 Sx, 23 = 100 Sx
 	MaxPricePoints = 2500, -- spend cap in playtime Points (0 = no cap). Points are scarce, small numbers.
 	ScanInterval = 0, -- pause between sweeps per scanner (0 = back-to-back)
-	Workers = 3, -- parallel scanners
 
 	AutoChop = false,
 	AutoEquipAxe = true,
@@ -247,8 +274,15 @@ local function tryBuy(entry, currency)
 	end
 	-- claim the id BEFORE yielding on the invoke so parallel scanners can't double-buy it
 	tried[entry.Id] = os.clock() + 30
-	local res = marketBuy(entry.Id, entry.Currency or currency, price)
-	local code = res and res.code or "nil"
+	local res, code
+	for _ = 1, 4 do
+		res = marketBuy(entry.Id, entry.Currency or currency, price)
+		code = res and res.code or "nil"
+		if code ~= "Busy" then
+			break
+		end
+		task.wait(0.25)
+	end
 	if code == "Bought" or code == "Inbox" or code == "Refunded" then
 		stats.bought = stats.bought + 1
 		stats.lastBuy = string.format("%s (%s) %s/s", tostring(entry.Name), tostring(entry.Tier), formatCash(entryIncome(entry)))
@@ -321,7 +355,7 @@ local function startWorker(id)
 	workersOn[id] = true
 	task.spawn(function()
 		task.wait((id - 1) * 0.07) -- stagger so scanners don't all hit at once
-		while running and CFG.AutoBuy and marketReady() and id <= CFG.Workers do
+		while running and CFG.AutoBuy and marketReady() and id <= 1 do
 			local acc = sweep()
 			sweeps = sweeps + 1
 			stats.scanned = acc.seen
@@ -349,7 +383,7 @@ task.spawn(function()
 		elseif not marketReady() then
 			stats.status = "market remote not found"
 		else
-			for id = 1, CFG.Workers do
+			for id = 1, 1 do
 				if not workersOn[id] then
 					startWorker(id)
 				end
@@ -361,15 +395,11 @@ task.spawn(function()
 				end
 			end
 			if now - windowStart >= 1 then
-				stats.rate = (sweeps - windowSweeps) / (now - windowStart)
-				windowStart, windowSweeps = now, sweeps
+				stats.rate = (bucket.calls - windowSweeps) / (now - windowStart)
+				windowStart, windowSweeps = now, bucket.calls
 			end
 			if now - stats.boughtAt >= 3 then
-				local active = 0
-				for _ in pairs(workersOn) do
-					active = active + 1
-				end
-				stats.status = string.format("watching — %.1f scans/s · %d scanners", stats.rate or 0, active)
+				stats.status = string.format("watching — %.1f calls/s (cap %d)", stats.rate or 0, callCap())
 				if stats.listErr then
 					stats.status = stats.status .. " · list: " .. stats.listErr
 					stats.listErr = nil
@@ -612,7 +642,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0011"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0012"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -924,6 +954,7 @@ local function buildMenu()
 		l.TextSize = 12
 		l.TextColor3 = T.dim
 		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextTruncate = Enum.TextTruncate.AtEnd
 		l.Text = txt
 		l.Parent = colv
 		return l
@@ -1049,7 +1080,7 @@ local function buildMenu()
 	addHeader(mL, "Filter — income (qi/s)")
 	-- qi/s = how much the pet earns per second (the game's petIncome)
 	-- magnitude slider: exponent 20 (100 Qi/s) .. 23 (100 Sx/s), labeled in game format
-	addSlider(mL, "MinIncomeExp", "Min income", 20, 23, 0.1, "", nil, function(v)
+	addSlider(mL, "MinIncomeExp", "Min income", 12, 23, 0.1, "", nil, function(v)
 		return formatCash(10 ^ v) .. "/s"
 	end)
 	addHeader(mL, "Filter — spend (points)")
@@ -1062,10 +1093,9 @@ local function buildMenu()
 		end
 		return string.format("%.2fs", v)
 	end)
-	addSlider(mL, "Workers", "Scanners", 1, 8, 1, "")
 
 	addHeader(mR, "Status", true)
-	local sLine = addText(mR, "status: idle")
+	local sLine = addText(mR, "speed: --")
 	local boughtLine = addText(mR, "bought: 0")
 	local lastLine = addText(mR, "last: none yet")
 	local bestLine = addText(mR, "best seen: --")
@@ -1113,7 +1143,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0011")
+	addText(cR, "build: b0012")
 
 	selectTab("MARKET")
 
@@ -1161,7 +1191,7 @@ local function buildMenu()
 		while running and gui.Parent do
 			task.wait(0.3)
 			statusLbl.Text = tostring(stats.status)
-			sLine.Text = "status: " .. tostring(stats.status)
+			sLine.Text = string.format("speed: %.1f calls/s", stats.rate or 0)
 			boughtLine.Text = "bought: " .. tostring(stats.bought)
 			lastLine.Text = "last: " .. tostring(stats.lastBuy)
 			bestLine.Text = "best seen: " .. tostring(stats.lastSeen)
