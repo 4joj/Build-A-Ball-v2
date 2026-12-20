@@ -1,4 +1,4 @@
--- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0006
+-- Chop Hub  ·  Chop a Tree and Grow an Egg [Xmas]  ·  by 1xjo  ·  b0007
 -- Auto-market: scans the Pet market and auto-buys Celestial pets whose income
 -- clears a qi/s threshold. Every remote name, action string, payload shape and
 -- the income math are taken from the game's own client (MarketMenu, EggGame.Config),
@@ -429,7 +429,7 @@ local function buildMenu()
 	subLbl.TextSize = 11
 	subLbl.TextColor3 = T.sub
 	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0006"
+	subLbl.Text = "Chop a Tree and Grow an Egg  ·  by 1xjo  ·  b0007"
 	subLbl.Parent = bar
 
 	local function barBtn(x, glyph)
@@ -584,7 +584,7 @@ local function buildMenu()
 		end)
 		return render
 	end
-	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange, fmtFn)
+	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange, fmtFn, editable)
 		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, 0, 0, 46)
 		row.LayoutOrder = nextOrd(colv)
@@ -592,7 +592,7 @@ local function buildMenu()
 		row.Parent = colv
 		local lbl = Instance.new("TextLabel")
 		lbl.BackgroundTransparency = 1
-		lbl.Size = UDim2.new(1, -90, 0, 18)
+		lbl.Size = UDim2.new(1, -116, 0, 18)
 		lbl.Position = UDim2.fromOffset(0, 2)
 		lbl.Font = Enum.Font.Gotham
 		lbl.TextSize = 13
@@ -600,15 +600,38 @@ local function buildMenu()
 		lbl.TextXAlignment = Enum.TextXAlignment.Left
 		lbl.Text = label
 		lbl.Parent = row
-		local val = Instance.new("TextLabel")
-		val.BackgroundTransparency = 1
-		val.Size = UDim2.fromOffset(90, 18)
-		val.Position = UDim2.new(1, -90, 0, 2)
-		val.Font = Enum.Font.GothamBold
-		val.TextSize = 12
-		val.TextColor3 = T.accent
-		val.TextXAlignment = Enum.TextXAlignment.Right
-		val.Parent = row
+		local val
+		if editable then
+			-- typable value box, kept in sync with the slider
+			val = Instance.new("TextBox")
+			val.Size = UDim2.fromOffset(112, 20)
+			val.Position = UDim2.new(1, -112, 0, 1)
+			val.BackgroundColor3 = T.surf
+			val.BorderSizePixel = 0
+			val.ClearTextOnFocus = false
+			val.TextEditable = true
+			val.Font = Enum.Font.GothamBold
+			val.TextSize = 12
+			val.TextColor3 = T.accent
+			val.TextXAlignment = Enum.TextXAlignment.Right
+			val.Parent = row
+			corner(val, 4)
+			stroke(val, T.line, 1)
+			local vpad = Instance.new("UIPadding")
+			vpad.PaddingRight = UDim.new(0, 8)
+			vpad.PaddingLeft = UDim.new(0, 8)
+			vpad.Parent = val
+		else
+			val = Instance.new("TextLabel")
+			val.Size = UDim2.fromOffset(112, 18)
+			val.Position = UDim2.new(1, -112, 0, 2)
+			val.BackgroundTransparency = 1
+			val.Font = Enum.Font.GothamBold
+			val.TextSize = 12
+			val.TextColor3 = T.accent
+			val.TextXAlignment = Enum.TextXAlignment.Right
+			val.Parent = row
+		end
 		local track = Instance.new("Frame")
 		track.Size = UDim2.new(1, 0, 0, 6)
 		track.Position = UDim2.fromOffset(0, 28)
@@ -675,6 +698,22 @@ local function buildMenu()
 				saveConfig()
 			end
 		end)
+		if editable then
+			val.FocusLost:Connect(function()
+				-- pull the first number out of whatever was typed (strips " P", commas, etc.)
+				local raw = string.gsub(val.Text, "[^%d%.]", "")
+				local num = tonumber(raw)
+				if num then
+					apply(num)
+					if onChange then
+						pcall(onChange, CFG[key])
+					end
+					saveConfig()
+				else
+					apply(CFG[key] or lo) -- bad input, restore
+				end
+			end)
+		end
 	end
 	local function addButton(colv, label, onClick)
 		local b = Instance.new("TextButton")
@@ -828,10 +867,8 @@ local function buildMenu()
 	addSlider(mL, "MinQiPerSec", "Min income", 1, 100, 1, " Qi/s")
 	addHeader(mL, "Filter — spend (points)")
 	-- spend cap in playtime Points. Points are scarce (small numbers), so this is a
-	-- plain linear slider, 1 to 10000.
-	addSlider(mL, "MaxPricePoints", "Max price", 1, 10000, 1, " P", nil, function(v)
-		return "under " .. tostring(math.floor(v + 0.5)) .. " P"
-	end)
+	-- plain linear slider 1..10000, with a typable value box kept in sync.
+	addSlider(mL, "MaxPricePoints", "Max price", 1, 10000, 1, " P", nil, nil, true)
 	addSlider(mL, "ScanInterval", "Scan every", 1, 10, 1, "s")
 
 	addHeader(mR, "Status", true)
@@ -870,7 +907,7 @@ local function buildMenu()
 	linkLine.TextColor3 = marketReady() and T.sub or Color3.fromRGB(230, 120, 120)
 	addText(cR, "spend currency: " .. (marketCashOff() and "Points" or "Cash + Points"))
 	addText(cR, "qi/s = pet income  ·  10 qi/s = 1e19")
-	addText(cR, "build: b0006")
+	addText(cR, "build: b0007")
 
 	selectTab("MARKET")
 
