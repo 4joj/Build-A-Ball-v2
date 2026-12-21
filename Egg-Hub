@@ -1,10 +1,11 @@
--- Egg Hub  ·  Throw An Egg Into Space  ·  by 1xjo  ·  b0001
+-- Egg Hub  ·  Throw An Egg Into Space  ·  by 1xjo  ·  b0002
 -- Place 128516664027669. Every action string and payload below comes from the
 -- game's own client (decompiled place file, 2026-12-21). Nothing here is guessed:
 --   ReplicatedStorage.Remotes.Act:FireServer(action, ...)
 --     start, CFrame            open a throw          (TossClient.Toss begin)
 --     throw, {t,lucky,frame,oc} lock the meter       (TossClient.Toss begin)
 --     bench, bool              start / stop curling  (TossClient.Curl throughBlack)
+--     present, tossId, index    hit a 2X PET LUCK present (TossClient.Presents)
 --     curlBoost, bubbleId      pop the 2X bubble     (attribute CurlBubble)
 --     upgrade, "Bench"         next curl bar         (TossClient.Menus)
 --     unlock                   +1 pet slot, cash     (TossClient.SideMenus)
@@ -20,7 +21,7 @@ local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
-local BUILD = "b0001"
+local BUILD = "b0002"
 
 if _G.__EggHub then
 	pcall(function()
@@ -73,6 +74,7 @@ local CFG = {
 	TopChance = 100, -- % of throws stopped on the very top of the bar, the rest land just under it
 	ThrowDelay = 0.5, -- pause between throws
 	SkipReveal = true,
+	AutoPresents = true, -- hit the 2X PET LUCK presents while the egg flies
 
 	AutoTrain = false,
 	AutoBoost = true,
@@ -297,6 +299,7 @@ local stats = {
 	bars = 0,
 	slots = 0,
 	boosts = 0,
+	presents = 0,
 	claims = 0,
 	nextBuy = "--",
 	startCash = nil,
@@ -385,6 +388,84 @@ if Fx then
 			end
 		elseif kind == "end" and LOGS.verbose then
 			logLine("[THROW] end:", tostring(info))
+		end
+	end))
+end
+
+-- 2X PET LUCK presents. Note "tossed" carries { id, at, presents = { plan, life } }:
+-- present i is up from at + plan[i] for life seconds (server clock). Clicking the
+-- game's own button keeps its counter and effects right; anything that never got a
+-- button is sent directly before its window closes. The server ignores repeats.
+local presentClicks = 0
+local presentRun = nil
+
+local function clickButton(button)
+	if typeof(firesignal) == "function" then
+		return (asGame(firesignal, button.MouseButton1Down, 0, 0))
+	end
+	if typeof(getconnections) == "function" then
+		return (asGame(function()
+			local hit = false
+			for _, c in ipairs(getconnections(button.MouseButton1Down)) do
+				if type(c.Function) == "function" then
+					c.Function(0, 0)
+				else
+					c:Fire(0, 0)
+				end
+				hit = true
+			end
+			assert(hit, "no handler on the present button")
+		end))
+	end
+	return false
+end
+
+task.spawn(function()
+	local pg = LocalPlayer:WaitForChild("PlayerGui", 30)
+	local screen = pg and pg:WaitForChild("TossPresents", 60)
+	if not (running and screen) then
+		return
+	end
+	table.insert(connections, screen.DescendantAdded:Connect(function(b)
+		if not CFG.AutoPresents or not b:IsA("TextButton") or b.Name ~= "Button" then
+			return
+		end
+		task.wait(0.15 + math.random() * 0.25)
+		if running and CFG.AutoPresents and b:IsDescendantOf(screen) and clickButton(b) then
+			presentClicks = presentClicks + 1
+			stats.presents = stats.presents + 1
+			logLine("[LUCK] hit present", presentClicks)
+		end
+	end))
+end)
+
+local function planPresents(info)
+	if type(info) ~= "table" or type(info.presents) ~= "table" or type(info.presents.plan) ~= "table" then
+		return
+	end
+	local at, life = tonumber(info.at), tonumber(info.presents.life) or 1.4
+	if not at or info.id == nil then
+		return
+	end
+	presentRun = info.id
+	presentClicks = 0
+	logLine("[LUCK]", #info.presents.plan, "presents on this throw")
+	for i, when in ipairs(info.presents.plan) do
+		task.delay(math.max(at + num(when) + life - 0.2 - workspace:GetServerTimeNow(), 0), function()
+			if running and CFG.AutoPresents and presentRun == info.id and presentClicks < i then
+				send("present", info.id, i)
+				presentClicks = presentClicks + 1
+				stats.presents = stats.presents + 1
+				logLine("[LUCK] sent present", i, "directly")
+			end
+		end)
+	end
+end
+
+if Note then
+	table.insert(connections, Note.OnClientEvent:Connect(function(kind, info)
+		if kind == "tossed" then
+			planPresents(info)
 		end
 	end))
 end
@@ -1514,6 +1595,7 @@ local function buildMenu()
 	addSlider(fL, "TopChance", "Top of the bar", 0, 100, 1, "%")
 	addSlider(fL, "ThrowDelay", "Delay between", 0, 10, 0.1, "s")
 	addCheck(fL, "SkipReveal", "Skip reveals when allowed")
+	addCheck(fL, "AutoPresents", "Hit 2X pet luck presents")
 	addHeader(fL, "Strength")
 	addCheck(fL, "AutoTrain", "Auto train on the curl bar")
 	addCheck(fL, "AutoBoost", "Pop 2X bubbles")
@@ -1524,6 +1606,7 @@ local function buildMenu()
 	local throwLine = addText(fR, "throws: 0")
 	local perfLine = addText(fR, "perfect: 0")
 	local lastLine = addText(fR, "last: none yet")
+	local presLine = addText(fR, "2X luck presents: 0")
 	local boostLine = addText(fR, "2X bubbles: 0")
 	addHeader(fR, "Money")
 	local cashLine = addText(fR, "cash: --")
@@ -1645,7 +1728,7 @@ local function buildMenu()
 		end)
 		return b
 	end
-	local FILTERS = { "ALL", "THROW", "TRAIN", "PET", "SELL", "BUY", "CLAIM", "NET", "GAME", "SET", "ERR" }
+	local FILTERS = { "ALL", "THROW", "LUCK", "TRAIN", "PET", "SELL", "BUY", "CLAIM", "NET", "GAME", "SET", "ERR" }
 	local filterIdx = 1
 	logBtn2("Show: ALL", 110, function(b)
 		filterIdx = filterIdx % #FILTERS + 1
@@ -1798,6 +1881,7 @@ local function buildMenu()
 			throwLine.Text = string.format("throws: %d  ·  refused: %d", stats.throws, stats.rejected)
 			perfLine.Text = "perfect: " .. stats.perfect
 			lastLine.Text = "last: " .. tostring(stats.last)
+			presLine.Text = "2X luck presents: " .. stats.presents
 			boostLine.Text = "2X bubbles: " .. stats.boosts
 			buyLine.Text = "next: " .. tostring(stats.nextBuy)
 			boughtLine.Text = string.format("bought: %d bars, %d slots", stats.bars, stats.slots)
