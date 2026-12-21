@@ -1,0 +1,1842 @@
+-- Egg Hub  ·  Throw An Egg Into Space  ·  by 1xjo  ·  b0001
+-- Place 128516664027669. Every action string and payload below comes from the
+-- game's own client (decompiled place file, 2026-12-21). Nothing here is guessed:
+--   ReplicatedStorage.Remotes.Act:FireServer(action, ...)
+--     start, CFrame            open a throw          (TossClient.Toss begin)
+--     throw, {t,lucky,frame,oc} lock the meter       (TossClient.Toss begin)
+--     bench, bool              start / stop curling  (TossClient.Curl throughBlack)
+--     curlBoost, bubbleId      pop the 2X bubble     (attribute CurlBubble)
+--     upgrade, "Bench"         next curl bar         (TossClient.Menus)
+--     unlock                   +1 pet slot, cash     (TossClient.SideMenus)
+--     equipBest / hatch, n / sellMany, {ids,lines}
+--     playGift, "all" / daily / dailyQuest, {cmd,i,on,id} / indexClaim, "all"
+--     advent / offline, "claim" / freeEgg / code, string
+--   Meter: Config.meterHalf() is the time the bar needs to reach the top.
+-- No action that opens a Robux prompt is ever sent.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local BUILD = "b0001"
+
+if _G.__EggHub then
+	pcall(function()
+		_G.__EggHub.destroy()
+	end)
+end
+
+local running = true
+local connections = {}
+
+-- ============================ log ============================
+local LOG_FILE = "EggHub_log.txt"
+local LOGS = { lines = {}, max = 1000, dirty = false, toFile = false, verbose = false, filter = "ALL" }
+
+local function logLine(...)
+	local parts = {}
+	for i = 1, select("#", ...) do
+		parts[i] = tostring((select(i, ...)))
+	end
+	local line = os.date("%H:%M:%S") .. "  " .. table.concat(parts, " ")
+	table.insert(LOGS.lines, line)
+	if #LOGS.lines > LOGS.max then
+		table.remove(LOGS.lines, 1)
+	end
+	LOGS.dirty = true
+	if LOGS.toFile and typeof(appendfile) == "function" then
+		pcall(appendfile, LOG_FILE, line .. "\n")
+	end
+end
+
+local function dumpT(t)
+	if type(t) ~= "table" then
+		return tostring(t)
+	end
+	local out, n = {}, 0
+	for k, v in pairs(t) do
+		n = n + 1
+		if n > 20 then
+			table.insert(out, "+more")
+			break
+		end
+		table.insert(out, tostring(k) .. "=" .. (type(v) == "table" and "[table]" or tostring(v)))
+	end
+	return "{" .. table.concat(out, " ") .. "}"
+end
+
+-- ============================ config ============================
+local CFG = {
+	AutoThrow = false,
+	TopChance = 100, -- % of throws stopped on the very top of the bar, the rest land just under it
+	ThrowDelay = 0.5, -- pause between throws
+	SkipReveal = true,
+
+	AutoTrain = false,
+	AutoBoost = true,
+	TrainSecs = 60, -- with Auto throw also on: train this long, then throw
+	ThrowsPerCycle = 5, -- and this many throws before training again
+
+	AutoBar = false,
+	AutoSlot = false,
+	AutoEquip = true,
+	AutoHatch = true,
+
+	AutoSell = false,
+	SellAt = 100, -- sell once this many pets are in the bag
+	KeepSpecial = true, -- keep mutated / huge / rare pets (the game's own "special" test)
+
+	ClaimGifts = true,
+	ClaimDaily = true,
+	ClaimQuests = true,
+	ClaimIndex = true,
+	ClaimAdvent = true,
+	ClaimOffline = true,
+	ClaimFreeEgg = true,
+	ClaimCodes = true,
+
+	AntiAfk = true,
+	LogToFile = false,
+	Theme = "eulen",
+	HideKey = Enum.KeyCode.Insert,
+}
+
+local CONFIG_FILE = "EggHub_config.json"
+local function hasFS()
+	return typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
+end
+local function saveConfig()
+	if not hasFS() then
+		return
+	end
+	local out = {}
+	for k, v in pairs(CFG) do
+		out[k] = (typeof(v) == "EnumItem") and v.Name or v
+	end
+	pcall(function()
+		writefile(CONFIG_FILE, HttpService:JSONEncode(out))
+	end)
+end
+local function loadConfig()
+	if not hasFS() then
+		return
+	end
+	pcall(function()
+		if not isfile(CONFIG_FILE) then
+			return
+		end
+		for k, v in pairs(HttpService:JSONDecode(readfile(CONFIG_FILE))) do
+			if k == "HideKey" then
+				if type(v) == "string" and Enum.KeyCode[v] then
+					CFG.HideKey = Enum.KeyCode[v]
+				end
+			elseif CFG[k] ~= nil and type(CFG[k]) == type(v) then
+				CFG[k] = v
+			end
+		end
+	end)
+end
+loadConfig()
+LOGS.toFile = CFG.LogToFile == true
+
+-- ============================ game link ============================
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 20)
+local Act = Remotes and Remotes:WaitForChild("Act", 10)
+local Fx = Remotes and Remotes:WaitForChild("Fx", 10)
+local Note = Remotes and Remotes:WaitForChild("Note", 10)
+local DataRemote = Remotes and Remotes:WaitForChild("Data", 10)
+local Shared = ReplicatedStorage:WaitForChild("Shared", 10)
+
+-- The game's functions call require() themselves, which Roblox refuses from an
+-- elevated thread. Run them on a thread with the identity a LocalScript has.
+local setIdentity = (typeof(setthreadidentity) == "function" and setthreadidentity)
+	or (typeof(setidentity) == "function" and setidentity)
+	or nil
+
+local function asGame(fn, ...)
+	local args = table.pack(...)
+	local done, res = false, nil
+	task.spawn(function()
+		if setIdentity then
+			pcall(setIdentity, 2)
+		end
+		res = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < 10 do
+		task.wait()
+	end
+	if not done then
+		return false, "timed out"
+	end
+	return table.unpack(res, 1, res.n)
+end
+
+local function loadModule(inst, label)
+	if not inst then
+		logLine("[ERR] module missing:", label)
+		return nil
+	end
+	local ok, mod = pcall(require, inst)
+	if not ok then
+		ok, mod = asGame(function()
+			return require(inst)
+		end)
+	end
+	if ok and type(mod) == "table" then
+		return mod
+	end
+	logLine("[ERR] require failed:", label, tostring(mod))
+	return nil
+end
+
+local function sharedModule(name)
+	return loadModule(Shared and Shared:FindFirstChild(name), "Shared." .. name)
+end
+
+local Config = sharedModule("Config")
+local Fmt = sharedModule("Fmt")
+local Lib = {
+	SellPlan = sharedModule("SellPlan"),
+	PlayGifts = sharedModule("PlayGifts"),
+	Daily = sharedModule("Daily"),
+	Quests = sharedModule("Quests"),
+	Advent = sharedModule("Advent"),
+	FreeEgg = sharedModule("FreeEgg"),
+}
+
+local Client = { State = nil, Toss = nil, Meter = nil, Skip = nil, native = false }
+local lastData = nil
+
+do
+	local ps = LocalPlayer:WaitForChild("PlayerScripts", 10)
+	local folder = ps and ps:WaitForChild("TossClient", 10)
+	local state = folder and loadModule(folder:FindFirstChild("State"), "State")
+	if state then
+		local t0 = os.clock()
+		while state.data == nil and os.clock() - t0 < 10 do
+			task.wait(0.1)
+		end
+	end
+	-- State.data is only filled on the game's own copy. If it is empty the executor
+	-- handed over a fresh copy, and loading Toss that way would run a second client.
+	if state and state.data ~= nil then
+		Client.State = state
+		Client.Toss = loadModule(folder:FindFirstChild("Toss"), "Toss")
+		Client.Meter = loadModule(folder:FindFirstChild("ThrowMeter"), "ThrowMeter")
+		Client.Skip = loadModule(folder:FindFirstChild("SkipReveal"), "SkipReveal")
+		Client.native = Client.Toss ~= nil
+			and Client.Meter ~= nil
+			and type(Client.Toss.begin) == "function"
+			and type(Client.Toss.canStart) == "function"
+			and type(Client.Meter.replayStop) == "function"
+	else
+		logLine("[ERR] game client state not shared by this executor - using raw remotes")
+	end
+end
+
+if DataRemote then
+	table.insert(connections, DataRemote.OnClientEvent:Connect(function(d)
+		if type(d) == "table" then
+			if d.Bag == nil and lastData then
+				d.Bag = lastData.Bag
+			end
+			lastData = d
+		end
+	end))
+end
+
+local function getData()
+	return (Client.State and Client.State.data) or lastData
+end
+
+local function linked()
+	return Act ~= nil and Config ~= nil
+end
+
+local function send(action, ...)
+	if not Act then
+		return
+	end
+	if LOGS.verbose then
+		local a = {}
+		for i = 1, select("#", ...) do
+			a[i] = dumpT((select(i, ...)))
+		end
+		logLine("[NET]", action, table.concat(a, ", "))
+	end
+	Act:FireServer(action, ...)
+end
+
+local function cashText(n)
+	if Fmt and type(Fmt.cash) == "function" then
+		local ok, s = pcall(Fmt.cash, n)
+		if ok then
+			return tostring(s)
+		end
+	end
+	return string.format("$%.3g", n or 0)
+end
+
+local function num(v)
+	v = tonumber(v)
+	return (v and v == v) and v or 0
+end
+
+local stats = {
+	status = "idle",
+	throws = 0,
+	perfect = 0,
+	rejected = 0,
+	last = "none yet",
+	hatched = 0,
+	sold = 0,
+	bars = 0,
+	slots = 0,
+	boosts = 0,
+	claims = 0,
+	nextBuy = "--",
+	startCash = nil,
+	startAt = os.clock(),
+}
+
+-- ============================ character / plot ============================
+local function rootPart()
+	local c = LocalPlayer.Character
+	local hum = c and c:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then
+		return nil
+	end
+	return c:FindFirstChild("HumanoidRootPart")
+end
+
+local function myPlot()
+	local map = workspace:FindFirstChild("Map")
+	local plots = map and map:FindFirstChild("Plots")
+	if not plots then
+		return nil
+	end
+	for _, p in ipairs(plots:GetChildren()) do
+		if p:GetAttribute("Owner") == LocalPlayer.UserId then
+			return p
+		end
+	end
+	return nil
+end
+
+local function moveTo(cf)
+	local r = rootPart()
+	if not r then
+		return false
+	end
+	r.AssemblyLinearVelocity = Vector3.zero
+	LocalPlayer.Character:PivotTo(cf)
+	return true
+end
+
+local function benching()
+	return LocalPlayer:GetAttribute("Benching") == true
+end
+
+local function tossing()
+	if LocalPlayer:GetAttribute("Tossing") == true then
+		return true
+	end
+	return Client.State ~= nil and Client.State.run ~= nil
+end
+
+local function waitFor(secs, test)
+	local t0 = os.clock()
+	while running and os.clock() - t0 < secs do
+		if test() then
+			return true
+		end
+		task.wait(0.05)
+	end
+	return test()
+end
+
+-- ============================ throw ============================
+local tossSeen = 0 -- bumped each time the server confirms one of our throws
+
+if Fx then
+	table.insert(connections, Fx.OnClientEvent:Connect(function(kind, userId, info)
+		if userId ~= LocalPlayer.UserId then
+			return
+		end
+		if kind == "toss" then
+			tossSeen = tossSeen + 1
+			if type(info) == "table" then
+				local h = num(info.h)
+				local rating = num(info.rating)
+				if rating == 1 then
+					stats.perfect = stats.perfect + 1
+				end
+				local names = Config and Config.Toss and Config.Toss.RATINGS
+				local r = names and names[rating]
+				stats.last = string.format("%s  %.4g m", r and r.name or "throw", h)
+				logLine("[THROW] landed:", stats.last)
+				if LOGS.verbose then
+					logLine("[THROW] raw", dumpT(info))
+				end
+			end
+		elseif kind == "end" and LOGS.verbose then
+			logLine("[THROW] end:", tostring(info))
+		end
+	end))
+end
+
+-- when to stop the bar. meterHalf() = seconds from empty to the very top
+local function stopTime()
+	local half = Config.meterHalf()
+	if math.random(1, 100) <= CFG.TopChance then
+		-- the "top" window is 10 ms wide at its narrowest; stay inside it
+		return half + (math.random() - 0.5) * 0.006
+	end
+	return half * (0.955 + math.random() * 0.025)
+end
+
+local function flatLook(root)
+	local v = root.CFrame.LookVector
+	v = Vector3.new(v.X, 0, v.Z)
+	return v.Magnitude > 0.01 and v.Unit or Vector3.new(0, 0, -1)
+end
+
+local function throwNative(at)
+	local ok, began = asGame(Client.Toss.begin, true)
+	if not ok then
+		logLine("[ERR] Toss.begin:", tostring(began), "- switching to raw remotes")
+		Client.native = false
+		if type(Client.Toss.replayEnd) == "function" then
+			asGame(Client.Toss.replayEnd)
+		end
+		return false
+	end
+	if not began then
+		return false
+	end
+	local t0 = os.clock()
+	while running and os.clock() - t0 < at do
+		task.wait()
+	end
+	asGame(Client.Meter.replayStop, at)
+	return true
+end
+
+local function throwRaw(at)
+	local root = rootPart()
+	if not root then
+		return false
+	end
+	send("start", CFrame.lookAt(root.Position, root.Position + flatLook(root)))
+	local t0 = os.clock()
+	while running and os.clock() - t0 < at do
+		task.wait()
+	end
+	send("throw", { t = at, lucky = false, frame = 1 / 60, oc = false })
+	return true
+end
+
+local function whyBlocked()
+	local s = Client.State
+	if not rootPart() then
+		return "waiting for character"
+	end
+	if s then
+		if s.menuOpen then
+			return "close the open menu to throw"
+		end
+		if s.autoSession then
+			return "the game's own Auto Toss is running"
+		end
+		if s.hatching then
+			return "hatching"
+		end
+	end
+	if tossing() then
+		return "throw in progress"
+	end
+	return "waiting for the game"
+end
+
+local rejects = 0
+
+local function throwOnce()
+	if Client.native then
+		local ok, can = asGame(Client.Toss.canStart)
+		if ok and not can then
+			stats.status = whyBlocked()
+			task.wait(0.4)
+			return false
+		end
+	elseif tossing() or not rootPart() then
+		stats.status = whyBlocked()
+		task.wait(0.4)
+		return false
+	end
+
+	stats.status = "throwing"
+	local before = tossSeen
+	local at = stopTime()
+	local sent
+	if Client.native then
+		sent = throwNative(at)
+	else
+		sent = throwRaw(at)
+	end
+	if not sent then
+		task.wait(0.5)
+		return false
+	end
+
+	local landed = waitFor(8, function()
+		return tossSeen > before
+	end)
+	if not landed then
+		rejects = rejects + 1
+		stats.rejected = stats.rejected + 1
+		local pause = math.min(5 * rejects, 30)
+		logLine("[THROW] server did not confirm, retry in", pause .. "s", "(" .. rejects .. " in a row)")
+		stats.status = "throw refused, waiting " .. pause .. "s"
+		task.wait(pause)
+		return false
+	end
+	rejects = 0
+	stats.throws = stats.throws + 1
+	stats.status = "egg in the air"
+
+	-- ride it out; SkipReveal.skip only acts when the game allows a skip
+	local nextSkip = 0
+	waitFor(75, function()
+		if CFG.SkipReveal and Client.Skip and type(Client.Skip.skip) == "function" and os.clock() >= nextSkip then
+			nextSkip = os.clock() + 0.3
+			asGame(Client.Skip.skip, false)
+		end
+		return not tossing()
+	end)
+	waitFor(12, function()
+		return LocalPlayer:GetAttribute("RewardRevealActive") ~= true
+	end)
+	task.wait(CFG.ThrowDelay)
+	return true
+end
+
+-- ============================ training ============================
+local trainFrom = nil -- where we stood before stepping on the pad
+
+local function startBench()
+	if benching() then
+		return true
+	end
+	if tossing() then
+		stats.status = "waiting for the throw to finish"
+		task.wait(0.4)
+		return false
+	end
+	local plot = myPlot()
+	local curl = plot and plot:FindFirstChild("Curl")
+	local base = curl and curl:FindFirstChild("Base")
+	local root = rootPart()
+	if not (base and root) then
+		stats.status = "no curl pad found on your plot"
+		task.wait(1)
+		return false
+	end
+	trainFrom = trainFrom or root.CFrame
+	moveTo(CFrame.new(base.Position + Vector3.new(0, 3.5, 0)) * root.CFrame.Rotation)
+	task.wait(0.35)
+	if not benching() then
+		send("bench", true)
+	end
+	if waitFor(2.5, benching) then
+		logLine("[TRAIN] on the bar")
+		return true
+	end
+	logLine("[TRAIN] server did not start the bar, retrying")
+	stats.status = "bar did not start, retrying"
+	task.wait(2)
+	return false
+end
+
+local function stopBench()
+	if benching() then
+		send("bench", false)
+		waitFor(2.5, function()
+			return not benching()
+		end)
+		logLine("[TRAIN] off the bar")
+		task.wait(0.3)
+	end
+	if trainFrom and not benching() then
+		moveTo(trainFrom)
+		trainFrom = nil
+		task.wait(0.4)
+	end
+end
+
+table.insert(connections, LocalPlayer:GetAttributeChangedSignal("CurlBubble"):Connect(function()
+	local id = LocalPlayer:GetAttribute("CurlBubble") or 0
+	if not CFG.AutoBoost or id == 0 or not benching() then
+		return
+	end
+	task.wait(0.3 + math.random() * 0.4)
+	if running and benching() and LocalPlayer:GetAttribute("CurlBubble") == id then
+		send("curlBoost", id)
+		stats.boosts = stats.boosts + 1
+	end
+end))
+
+-- ============================ pets / upgrades ============================
+local petsDirty = true
+local lastEquip = 0
+local lastSell = 0
+local asked = {} -- slot number -> os.clock of the last hatch request
+
+if Note then
+	table.insert(connections, Note.OnClientEvent:Connect(function(kind, a, b)
+		if kind == "hatch" or kind == "placed" then
+			petsDirty = true
+			if kind == "hatch" then
+				stats.hatched = stats.hatched + 1
+			end
+		elseif kind == "toast" then
+			logLine("[GAME]", tostring(a), b and ("(" .. tostring(b) .. ")") or "")
+		end
+	end))
+end
+
+local function hatchReady()
+	local plot = myPlot()
+	local slots = plot and plot:FindFirstChild("Slots")
+	if not slots then
+		return
+	end
+	local now = workspace:GetServerTimeNow()
+	for _, m in ipairs(slots:GetChildren()) do
+		local n = tonumber(string.match(m.Name, "%d+"))
+		if n and m:GetAttribute("State") == "egg" and now >= (m:GetAttribute("ReadyAt") or math.huge) then
+			if os.clock() - (asked[n] or -100) > 8 then
+				asked[n] = os.clock()
+				logLine("[PET] hatching slot", n)
+				send("hatch", n)
+				task.wait(0.2)
+			end
+		end
+	end
+end
+
+local function bagPets(data)
+	local n = 0
+	for _, v in pairs(type(data.Bag) == "table" and data.Bag or {}) do
+		if type(v) == "table" and v.t == "pet" then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+local function equipBest(data)
+	if not petsDirty or os.clock() - lastEquip < 10 or bagPets(data) == 0 then
+		return
+	end
+	lastEquip = os.clock()
+	petsDirty = false
+	send("equipBest")
+end
+
+-- SellPlan.make is the game's own sell list. It already holds back hearted pets,
+-- your best team and anything bought. Pets standing in the pen are never sent.
+local function sellPets(data)
+	if not Lib.SellPlan or bagPets(data) < CFG.SellAt or os.clock() - lastSell < 10 then
+		return
+	end
+	if Client.State and Client.State.trading then
+		return
+	end
+	local ok, plan = pcall(Lib.SellPlan.make, data, Client.State and Client.State.bagVeil or nil)
+	if not ok or type(plan) ~= "table" or type(plan.pets) ~= "table" then
+		logLine("[ERR] sell plan:", tostring(plan))
+		lastSell = os.clock()
+		return
+	end
+	local ids, total, kept = {}, 0, 0
+	for _, p in ipairs(plan.pets) do
+		if not p.line and not p.keep and not p.bought and not p.robux and type(p.it) == "table" then
+			local special = false
+			if CFG.KeepSpecial then
+				local sok, s = pcall(Lib.SellPlan.special, p.it)
+				special = not sok or s == true
+			end
+			if special then
+				kept = kept + 1
+			else
+				table.insert(ids, p.it.id)
+				total = total + num(p.price)
+			end
+		end
+	end
+	lastSell = os.clock()
+	if #ids == 0 then
+		logLine("[SELL] bag is at the limit but everything in it is protected (" .. kept .. " special)")
+		lastSell = os.clock() + 50
+		return
+	end
+	logLine("[SELL]", #ids, "pets for", cashText(total), "· kept", kept, "special")
+	send("sellMany", { ids = ids, lines = {} })
+	stats.sold = stats.sold + #ids
+end
+
+-- cheapest wanted upgrade first, one purchase per pass
+local lastBuy = 0
+local function buyUpgrades(data)
+	local best = nil
+	if CFG.AutoBar then
+		local tier = Config.benchTier(data)
+		local bar = Config.nextBar(tier)
+		if bar then
+			local locked, level = Config.barLocked(data, tier + 1)
+			if locked then
+				stats.nextBuy = "next bar needs level " .. tostring(level)
+			else
+				best = { kind = "bar", cost = num(bar.cost), name = tostring(bar.name or ("bar " .. (tier + 1))) }
+			end
+		end
+	end
+	if CFG.AutoSlot then
+		local slots = tonumber(data.Slots)
+		-- above CASH_SLOTS the same action opens a Robux prompt, so stop there
+		if slots and slots < Config.CASH_SLOTS then
+			local cost = num(Config.slotCost(slots + 1))
+			if not best or cost < best.cost then
+				best = { kind = "slot", cost = cost, name = "pet slot " .. (slots + 1) }
+			end
+		end
+	end
+	if not best then
+		return
+	end
+	stats.nextBuy = best.name .. " " .. cashText(best.cost)
+	if num(data.Cash) < best.cost or os.clock() - lastBuy < 1.5 then
+		return
+	end
+	lastBuy = os.clock()
+	logLine("[BUY]", best.name, cashText(best.cost))
+	if best.kind == "bar" then
+		send("upgrade", "Bench")
+		stats.bars = stats.bars + 1
+	else
+		send("unlock")
+		stats.slots = stats.slots + 1
+	end
+end
+
+-- ============================ free claims ============================
+local claimAt = {}
+local codesTried = {}
+
+local function claimOnce(key, gap, action, ...)
+	if os.clock() - (claimAt[key] or -1000) < gap then
+		return
+	end
+	claimAt[key] = os.clock()
+	stats.claims = stats.claims + 1
+	logLine("[CLAIM]", key)
+	send(action, ...)
+end
+
+local function localTz()
+	local here = os.date("*t")
+	here.isdst = false
+	local diff = os.time(here) - os.time(os.date("!*t"))
+	return math.floor(diff / 900 + 0.5) * 900
+end
+
+local function claimAll(data)
+	if Config.teaching(data) then
+		return
+	end
+	local now = math.floor(workspace:GetServerTimeNow())
+	if CFG.ClaimGifts and Lib.PlayGifts then
+		local t0 = LocalPlayer:GetAttribute("GiftT0")
+		if type(t0) == "number" then
+			local ready = Lib.PlayGifts.ready(math.max(0, workspace:GetServerTimeNow() - t0), num(LocalPlayer:GetAttribute("GiftGot")))
+			if type(ready) == "table" and #ready > 0 then
+				claimOnce("playtime gifts", 20, "playGift", "all")
+			end
+		end
+	end
+	if CFG.ClaimDaily and Lib.Daily then
+		local _, can = Lib.Daily.state(data, now, Lib.Daily.tzOf(data, localTz()))
+		if can == true then
+			claimOnce("daily reward", 60, "daily")
+		end
+	end
+	local dq = data.DailyQuest
+	if CFG.ClaimQuests and Lib.Quests and type(dq) == "table" and dq.V == Lib.Quests.V and type(dq.Ids) == "table" then
+		for i = 1, Lib.Quests.SLOTS do
+			if Lib.Quests.canClaim(dq, i) then
+				claimOnce("quest " .. i, 20, "dailyQuest", { cmd = "claim", i = i, on = dq.On, id = dq.Ids[i] })
+			end
+		end
+	end
+	if CFG.ClaimIndex and num(Config.indexWaiting(data)) > 0 then
+		claimOnce("index", 20, "indexClaim", "all")
+	end
+	if CFG.ClaimAdvent and Lib.Advent then
+		local tz = Lib.Advent.tzOf(data, localTz())
+		local day = Lib.Advent.today(now, tz)
+		if day and Lib.Advent.state(data, day, now, tz) == "ready" then
+			claimOnce("advent day " .. tostring(day), 60, "advent")
+		end
+	end
+	if CFG.ClaimOffline and num(data.Offline) > 0 then
+		claimOnce("offline cash", 30, "offline", "claim")
+	end
+	if CFG.ClaimCodes then
+		local code = workspace:GetAttribute("LiveCode")
+		if type(code) == "string" and code ~= "" and not codesTried[code] then
+			codesTried[code] = true
+			claimOnce("code " .. code, 2, "code", code)
+		end
+	end
+end
+
+-- the free egg has to be opened standing next to it
+local function claimFreeEgg()
+	if not (CFG.ClaimFreeEgg and Lib.FreeEgg) or os.clock() - (claimAt["free egg"] or -1000) < 45 then
+		return
+	end
+	if not Lib.FreeEgg.live() or benching() or tossing() then
+		return
+	end
+	local plot = myPlot()
+	local area = plot and plot:FindFirstChild("Area")
+	local egg = plot and Lib.FreeEgg.read(plot:GetAttribute("FreeEgg"))
+	local root = rootPart()
+	if not (area and egg and root) or num(egg.due) > workspace:GetServerTimeNow() then
+		return
+	end
+	local back = root.CFrame
+	local spot = Lib.FreeEgg.spot(area.CFrame, area.Size)
+	moveTo(CFrame.new(spot.Position + Vector3.new(0, 3.5, 0)) * CFrame.new(0, 0, 4))
+	task.wait(0.5)
+	claimOnce("free egg", 45, "freeEgg")
+	task.wait(1.5)
+	moveTo(back)
+	petsDirty = true
+	task.wait(0.4)
+end
+
+-- ============================ main loop ============================
+local function guarded(name, fn, ...)
+	local ok, err = pcall(fn, ...)
+	if not ok and os.clock() - (claimAt["err " .. name] or -1000) > 30 then
+		claimAt["err " .. name] = os.clock()
+		logLine("[ERR]", name, tostring(err))
+	end
+end
+
+local lastClaim = 0
+local function housekeeping()
+	local data = getData()
+	if not data or not Config then
+		return
+	end
+	if not stats.startCash and data.Cash then
+		stats.startCash = num(data.Cash)
+	end
+	if CFG.AutoHatch then
+		guarded("hatch", hatchReady)
+	end
+	if CFG.AutoEquip then
+		guarded("equip", equipBest, data)
+	end
+	if CFG.AutoSell then
+		guarded("sell", sellPets, data)
+	end
+	if CFG.AutoBar or CFG.AutoSlot then
+		guarded("upgrades", buyUpgrades, data)
+	else
+		stats.nextBuy = "off"
+	end
+	if os.clock() - lastClaim > 5 then
+		lastClaim = os.clock()
+		guarded("claims", claimAll, data)
+	end
+end
+
+local phase = { train = true, left = 0, till = 0 }
+
+local function farmStep()
+	if CFG.AutoTrain and (not CFG.AutoThrow or phase.train) then
+		if not startBench() then
+			return
+		end
+		if phase.till == 0 then
+			phase.till = os.clock() + CFG.TrainSecs
+		end
+		if CFG.AutoThrow then
+			stats.status = string.format("training, throwing in %ds", math.max(0, math.ceil(phase.till - os.clock())))
+			if os.clock() >= phase.till then
+				phase.train = false
+				phase.till = 0
+				phase.left = CFG.ThrowsPerCycle
+				stopBench()
+			end
+		else
+			phase.till = 0
+			stats.status = "training"
+		end
+		task.wait(0.25)
+		return
+	end
+	if CFG.AutoThrow then
+		stopBench()
+		guarded("free egg", claimFreeEgg)
+		if throwOnce() and CFG.AutoTrain then
+			phase.left = phase.left - 1
+			if phase.left <= 0 then
+				phase.train = true
+			end
+		end
+		return
+	end
+	phase.train = true
+	phase.till = 0
+	if trainFrom then
+		stopBench()
+	end
+	guarded("free egg", claimFreeEgg)
+	stats.status = "idle"
+	task.wait(0.3)
+end
+
+task.spawn(function()
+	while running do
+		if linked() and getData() then
+			guarded("farm", farmStep)
+			task.wait()
+		else
+			stats.status = linked() and "waiting for your save to load" or "game remotes not found - wrong game or updated"
+			task.wait(0.5)
+		end
+	end
+end)
+
+task.spawn(function()
+	while running do
+		guarded("housekeeping", housekeeping)
+		task.wait(1)
+	end
+end)
+
+-- the game hops servers after 17 idle minutes and Roblox kicks at 20
+task.spawn(function()
+	local vu = game:GetService("VirtualUser")
+	while running do
+		task.wait(45)
+		if running and CFG.AntiAfk then
+			pcall(function()
+				vu:CaptureController()
+				vu:ClickButton2(Vector2.new())
+			end)
+		end
+	end
+end)
+
+logLine("[SET] Egg Hub", BUILD, "act=" .. tostring(Act ~= nil), "config=" .. tostring(Config ~= nil), "mode=" .. (Client.native and "native" or "raw"), "data=" .. tostring(getData() ~= nil))
+
+-- ============================ GUI (eulen style) ============================
+local T = {
+	bg = Color3.fromRGB(14, 14, 17),
+	bar = Color3.fromRGB(11, 11, 14),
+	side = Color3.fromRGB(16, 16, 20),
+	surf = Color3.fromRGB(22, 23, 28),
+	surf2 = Color3.fromRGB(28, 29, 35),
+	line = Color3.fromRGB(33, 35, 42),
+	text = Color3.fromRGB(232, 234, 239),
+	sub = Color3.fromRGB(140, 146, 158),
+	dim = Color3.fromRGB(92, 98, 110),
+	accent = Color3.fromRGB(59, 130, 246),
+	track = Color3.fromRGB(35, 37, 44),
+}
+if CFG.Theme == "turquoise" then
+	T.accent = Color3.fromRGB(43, 224, 196)
+end
+
+local function corner(o, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 6)
+	c.Parent = o
+	return c
+end
+local function stroke(o, col, th)
+	local s = Instance.new("UIStroke")
+	s.Color = col
+	s.Thickness = th or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = o
+	return s
+end
+local function padAll(o, l, t, r, b)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, l)
+	p.PaddingTop = UDim.new(0, t or l)
+	p.PaddingRight = UDim.new(0, r or l)
+	p.PaddingBottom = UDim.new(0, b or t or l)
+	p.Parent = o
+	return p
+end
+
+local function buildMenu()
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "EggHub_" .. tostring(math.random(1000, 9999))
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 9999
+	gui.IgnoreGuiInset = true
+	pcall(function()
+		gui.Parent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+	end)
+	if not gui.Parent then
+		gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	end
+
+	local win = Instance.new("Frame")
+	win.Size = UDim2.fromOffset(560, 420)
+	win.Position = UDim2.fromScale(0.5, 0.5)
+	win.AnchorPoint = Vector2.new(0.5, 0.5)
+	win.BackgroundColor3 = T.bg
+	win.BorderSizePixel = 0
+	win.Parent = gui
+	corner(win, 8)
+	stroke(win, T.accent, 1)
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(1, 0, 0, 38)
+	bar.BackgroundColor3 = T.bar
+	bar.BorderSizePixel = 0
+	bar.Parent = win
+	corner(bar, 8)
+	local barFlat = Instance.new("Frame")
+	barFlat.Size = UDim2.new(1, 0, 0, 10)
+	barFlat.Position = UDim2.new(0, 0, 1, -10)
+	barFlat.BackgroundColor3 = T.bar
+	barFlat.BorderSizePixel = 0
+	barFlat.Parent = bar
+
+	local logo = Instance.new("Frame")
+	logo.Size = UDim2.fromOffset(22, 22)
+	logo.Position = UDim2.fromOffset(12, 8)
+	logo.BackgroundColor3 = T.accent
+	logo.BorderSizePixel = 0
+	logo.Parent = bar
+	corner(logo, 6)
+	local li1 = Instance.new("Frame")
+	li1.Size = UDim2.fromOffset(8, 8)
+	li1.Position = UDim2.fromOffset(4, 4)
+	li1.BackgroundColor3 = T.bar
+	li1.BorderSizePixel = 0
+	li1.Parent = logo
+	corner(li1, 2)
+	local li2 = Instance.new("Frame")
+	li2.Size = UDim2.fromOffset(5, 5)
+	li2.Position = UDim2.fromOffset(12, 12)
+	li2.BackgroundColor3 = T.bar
+	li2.BorderSizePixel = 0
+	li2.Parent = logo
+	corner(li2, 2)
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Position = UDim2.fromOffset(44, 5)
+	titleLbl.Size = UDim2.fromOffset(360, 16)
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13
+	titleLbl.TextColor3 = T.text
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Text = "Egg Hub"
+	titleLbl.Parent = bar
+	local subLbl = Instance.new("TextLabel")
+	subLbl.BackgroundTransparency = 1
+	subLbl.Position = UDim2.fromOffset(44, 20)
+	subLbl.Size = UDim2.fromOffset(380, 13)
+	subLbl.Font = Enum.Font.Gotham
+	subLbl.TextSize = 11
+	subLbl.TextColor3 = T.sub
+	subLbl.TextXAlignment = Enum.TextXAlignment.Left
+	subLbl.Text = "Throw An Egg Into Space  ·  by 1xjo  ·  " .. BUILD
+	subLbl.Parent = bar
+
+	local function barBtn(x, glyph)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(26, 26)
+		b.Position = UDim2.new(1, x, 0, 6)
+		b.BackgroundColor3 = T.surf2
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 14
+		b.TextColor3 = T.sub
+		b.Text = glyph
+		b.Parent = bar
+		corner(b, 6)
+		return b
+	end
+	local closeBtn = barBtn(-32, "X")
+	local minBtn = barBtn(-62, "-")
+
+	local body = Instance.new("Frame")
+	body.Size = UDim2.new(1, 0, 1, -38)
+	body.Position = UDim2.fromOffset(0, 38)
+	body.BackgroundTransparency = 1
+	body.Parent = win
+
+	local side = Instance.new("Frame")
+	side.Size = UDim2.new(0, 120, 1, 0)
+	side.BackgroundColor3 = T.side
+	side.BorderSizePixel = 0
+	side.Parent = body
+	local sideCap = Instance.new("TextLabel")
+	sideCap.BackgroundTransparency = 1
+	sideCap.Position = UDim2.fromOffset(16, 12)
+	sideCap.Size = UDim2.fromOffset(90, 12)
+	sideCap.Font = Enum.Font.GothamBold
+	sideCap.TextSize = 10
+	sideCap.TextColor3 = T.dim
+	sideCap.TextXAlignment = Enum.TextXAlignment.Left
+	sideCap.Text = "MENU"
+	sideCap.Parent = side
+	local tabHolder = Instance.new("Frame")
+	tabHolder.Position = UDim2.fromOffset(8, 32)
+	tabHolder.Size = UDim2.new(1, -16, 1, -40)
+	tabHolder.BackgroundTransparency = 1
+	tabHolder.Parent = side
+	local tabLay = Instance.new("UIListLayout")
+	tabLay.Padding = UDim.new(0, 4)
+	tabLay.Parent = tabHolder
+
+	local content = Instance.new("Frame")
+	content.Position = UDim2.fromOffset(120, 0)
+	content.Size = UDim2.new(1, -120, 1, 0)
+	content.BackgroundColor3 = T.bg
+	content.BorderSizePixel = 0
+	content.Parent = body
+
+	local footer = Instance.new("Frame")
+	footer.Size = UDim2.new(1, 0, 0, 26)
+	footer.Position = UDim2.new(0, 0, 1, -26)
+	footer.BackgroundColor3 = T.bar
+	footer.BorderSizePixel = 0
+	footer.Parent = content
+	local fdot = Instance.new("Frame")
+	fdot.Size = UDim2.fromOffset(7, 7)
+	fdot.Position = UDim2.fromOffset(12, 10)
+	fdot.BackgroundColor3 = T.accent
+	fdot.BorderSizePixel = 0
+	fdot.Parent = footer
+	corner(fdot, 4)
+	local statusLbl = Instance.new("TextLabel")
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Position = UDim2.fromOffset(26, 0)
+	statusLbl.Size = UDim2.new(1, -36, 1, 0)
+	statusLbl.Font = Enum.Font.Gotham
+	statusLbl.TextSize = 11
+	statusLbl.TextColor3 = T.sub
+	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	statusLbl.Text = "idle"
+	statusLbl.Parent = footer
+
+	local pageArea = Instance.new("Frame")
+	pageArea.Size = UDim2.new(1, 0, 1, -26)
+	pageArea.BackgroundTransparency = 1
+	pageArea.Parent = content
+
+	local ord = {}
+	local function nextOrd(colv)
+		ord[colv] = (ord[colv] or 0) + 1
+		return ord[colv]
+	end
+	local function addHeader(colv, txt, first)
+		local h = Instance.new("TextLabel")
+		h.Size = UDim2.new(1, 0, 0, first and 16 or 26)
+		h.LayoutOrder = nextOrd(colv)
+		h.BackgroundTransparency = 1
+		h.Font = Enum.Font.GothamBold
+		h.TextSize = 10
+		h.TextColor3 = T.sub
+		h.TextXAlignment = Enum.TextXAlignment.Left
+		h.TextYAlignment = Enum.TextYAlignment.Bottom
+		h.Text = string.upper(txt)
+		h.Parent = colv
+	end
+	local function addCheck(colv, key, label, onChange)
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, 0, 0, 28)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.AutoButtonColor = false
+		row.Text = ""
+		row.Parent = colv
+		local box = Instance.new("Frame")
+		box.Size = UDim2.fromOffset(17, 17)
+		box.Position = UDim2.fromOffset(0, 6)
+		box.BackgroundColor3 = CFG[key] and T.accent or T.surf
+		box.BorderSizePixel = 0
+		box.Parent = row
+		corner(box, 4)
+		local bst = stroke(box, CFG[key] and T.accent or T.line, 1)
+		local tick = Instance.new("TextLabel")
+		tick.BackgroundTransparency = 1
+		tick.Size = UDim2.fromScale(1, 1)
+		tick.Font = Enum.Font.GothamBold
+		tick.TextSize = 12
+		tick.TextColor3 = Color3.fromRGB(255, 255, 255)
+		tick.Text = "✓"
+		tick.Visible = CFG[key] == true
+		tick.Parent = box
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Position = UDim2.fromOffset(27, 0)
+		lbl.Size = UDim2.new(1, -27, 1, 0)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = CFG[key] and T.text or T.sub
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
+		local function render()
+			box.BackgroundColor3 = CFG[key] and T.accent or T.surf
+			bst.Color = CFG[key] and T.accent or T.line
+			tick.Visible = CFG[key] == true
+			lbl.TextColor3 = CFG[key] and T.text or T.sub
+		end
+		row.Activated:Connect(function()
+			CFG[key] = not CFG[key]
+			logLine("[SET]", key, "=", tostring(CFG[key]))
+			render()
+			if onChange then
+				pcall(onChange, CFG[key])
+			end
+			saveConfig()
+		end)
+		return render
+	end
+	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange, fmtFn, editable, parseFn)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 46)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.Parent = colv
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Size = UDim2.new(1, editable and -92 or -76, 0, 18)
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
+		lbl.Position = UDim2.fromOffset(0, 2)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = T.text
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
+		local val
+		if editable then
+			-- typable value box, kept in sync with the slider
+			val = Instance.new("TextBox")
+			val.Size = UDim2.fromOffset(86, 20)
+			val.Position = UDim2.new(1, -86, 0, 1)
+			val.BackgroundColor3 = T.surf
+			val.BorderSizePixel = 0
+			val.ClearTextOnFocus = false
+			val.TextEditable = true
+			val.Font = Enum.Font.GothamBold
+			val.TextSize = 12
+			val.TextColor3 = T.accent
+			val.TextXAlignment = Enum.TextXAlignment.Right
+			val.Parent = row
+			corner(val, 4)
+			stroke(val, T.line, 1)
+			local vpad = Instance.new("UIPadding")
+			vpad.PaddingRight = UDim.new(0, 6)
+			vpad.PaddingLeft = UDim.new(0, 6)
+			vpad.Parent = val
+		else
+			val = Instance.new("TextLabel")
+			val.Size = UDim2.fromOffset(72, 18)
+			val.Position = UDim2.new(1, -72, 0, 2)
+			val.BackgroundTransparency = 1
+			val.Font = Enum.Font.GothamBold
+			val.TextSize = 12
+			val.TextColor3 = T.accent
+			val.TextXAlignment = Enum.TextXAlignment.Right
+			val.Parent = row
+		end
+		local track = Instance.new("Frame")
+		track.Size = UDim2.new(1, 0, 0, 6)
+		track.Position = UDim2.fromOffset(0, 28)
+		track.BackgroundColor3 = T.track
+		track.BorderSizePixel = 0
+		track.Parent = row
+		corner(track, 3)
+		local fill = Instance.new("Frame")
+		fill.BackgroundColor3 = T.accent
+		fill.BorderSizePixel = 0
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.Parent = track
+		corner(fill, 3)
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(12, 12)
+		knob.AnchorPoint = Vector2.new(0.5, 0.5)
+		knob.Position = UDim2.new(0, 0, 0.5, 0)
+		knob.BackgroundColor3 = Color3.fromRGB(245, 248, 252)
+		knob.BorderSizePixel = 0
+		knob.Parent = track
+		corner(knob, 6)
+		local function fmt(v)
+			if fmtFn then
+				return fmtFn(v)
+			end
+			if step < 1 then
+				return string.format("%.2f%s", v, suffix or "")
+			end
+			return string.format("%d%s", math.floor(v + 0.5), suffix or "")
+		end
+		local function apply(v)
+			v = math.clamp(v, lo, hi)
+			v = lo + math.floor((v - lo) / step + 0.5) * step
+			v = math.clamp(v, lo, hi)
+			CFG[key] = v
+			local a = (hi > lo) and (v - lo) / (hi - lo) or 0
+			fill.Size = UDim2.new(a, 0, 1, 0)
+			knob.Position = UDim2.new(a, 0, 0.5, 0)
+			val.Text = fmt(v)
+		end
+		apply(CFG[key] or lo)
+		local dragging = false
+		local function fromX(px)
+			local a = math.clamp((px - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+			apply(lo + a * (hi - lo))
+		end
+		track.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				fromX(i.Position.X)
+			end
+		end)
+		table.insert(connections, UserInputService.InputChanged:Connect(function(i)
+			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				fromX(i.Position.X)
+			end
+		end))
+		table.insert(connections, UserInputService.InputEnded:Connect(function(i)
+			if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) and dragging then
+				dragging = false
+				logLine("[SET]", key, "=", tostring(CFG[key]), "(" .. val.Text .. ")")
+				if onChange then
+					pcall(onChange, CFG[key])
+				end
+				saveConfig()
+			end
+		end))
+		if editable then
+			val.FocusLost:Connect(function()
+				-- pull the first number out of whatever was typed (strips " P", commas, etc.)
+				local num
+				if parseFn then
+					num = parseFn(val.Text)
+				else
+					num = tonumber((string.gsub(val.Text, "[^%d%.]", "")))
+				end
+				if num then
+					apply(num)
+					logLine("[SET]", key, "=", tostring(CFG[key]), "(typed " .. tostring(num) .. ")")
+					if onChange then
+						pcall(onChange, CFG[key])
+					end
+					saveConfig()
+				else
+					apply(CFG[key] or lo) -- bad input, restore
+				end
+			end)
+		end
+	end
+	local function addButton(colv, label, onClick)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, 0, 0, 32)
+		b.LayoutOrder = nextOrd(colv)
+		b.BackgroundColor3 = T.accent
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 13
+		b.TextColor3 = Color3.fromRGB(8, 14, 20)
+		b.Text = label
+		b.Parent = colv
+		corner(b, 6)
+		b.Activated:Connect(function()
+			pcall(onClick)
+		end)
+		return b
+	end
+	local function addText(colv, txt)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, 0, 0, 20)
+		l.LayoutOrder = nextOrd(colv)
+		l.BackgroundTransparency = 1
+		l.Font = Enum.Font.Gotham
+		l.TextSize = 12
+		l.TextColor3 = T.dim
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextTruncate = Enum.TextTruncate.AtEnd
+		l.Text = txt
+		l.Parent = colv
+		return l
+	end
+
+	local pages = {}
+	local function makePage(name)
+		local page = Instance.new("Frame")
+		page.Name = name
+		page.Size = UDim2.fromScale(1, 1)
+		page.BackgroundTransparency = 1
+		page.Visible = false
+		page.Parent = pageArea
+		local function makeCol(xScale, xOff, wAdj)
+			local col = Instance.new("ScrollingFrame")
+			col.Size = UDim2.new(0.5, wAdj, 1, -24)
+			col.Position = UDim2.new(xScale, xOff, 0, 14)
+			col.BackgroundTransparency = 1
+			col.BorderSizePixel = 0
+			col.ScrollBarThickness = 3
+			col.ScrollBarImageColor3 = T.line
+			col.CanvasSize = UDim2.new()
+			col.AutomaticCanvasSize = Enum.AutomaticSize.Y
+			col.Parent = page
+			padAll(col, 16, 0, 14, 10)
+			local lay = Instance.new("UIListLayout")
+			lay.Padding = UDim.new(0, 2)
+			lay.SortOrder = Enum.SortOrder.LayoutOrder
+			lay.Parent = col
+			return col
+		end
+		local L = makeCol(0, 0, -16)
+		local R = makeCol(0.5, 8, -24)
+		local divider = Instance.new("Frame")
+		divider.Size = UDim2.new(0, 1, 1, -36)
+		divider.Position = UDim2.new(0.5, 0, 0, 18)
+		divider.BackgroundColor3 = T.line
+		divider.BorderSizePixel = 0
+		divider.Parent = page
+		pages[name] = page
+		return page, L, R
+	end
+
+	local tabBtns = {}
+	local function selectTab(name)
+		for n, p in pairs(pages) do
+			p.Visible = (n == name)
+		end
+		for n, t in pairs(tabBtns) do
+			local on = (n == name)
+			t.bg.BackgroundTransparency = on and 0 or 1
+			t.barI.Visible = on
+			t.lbl.TextColor3 = on and T.text or T.sub
+		end
+	end
+	local function addTab(name)
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(1, 0, 0, 34)
+		holder.BackgroundTransparency = 1
+		holder.LayoutOrder = #tabBtns + 1
+		holder.Parent = tabHolder
+		local bg = Instance.new("TextButton")
+		bg.Size = UDim2.fromScale(1, 1)
+		bg.BackgroundColor3 = T.surf2
+		bg.BackgroundTransparency = 1
+		bg.AutoButtonColor = false
+		bg.Text = ""
+		bg.Parent = holder
+		corner(bg, 6)
+		local barI = Instance.new("Frame")
+		barI.Size = UDim2.fromOffset(3, 16)
+		barI.Position = UDim2.fromOffset(2, 9)
+		barI.BackgroundColor3 = T.accent
+		barI.BorderSizePixel = 0
+		barI.Visible = false
+		barI.Parent = holder
+		corner(barI, 2)
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Position = UDim2.fromOffset(16, 0)
+		lbl.Size = UDim2.new(1, -20, 1, 0)
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 12
+		lbl.TextColor3 = T.sub
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = name
+		lbl.Parent = holder
+		tabBtns[name] = { bg = bg, barI = barI, lbl = lbl }
+		bg.Activated:Connect(function()
+			selectTab(name)
+		end)
+	end
+
+	local function uiNotify(txt)
+		local n = Instance.new("TextLabel")
+		n.AnchorPoint = Vector2.new(0.5, 0)
+		n.Position = UDim2.new(0.5, 0, 0, 6)
+		n.Size = UDim2.fromOffset(300, 30)
+		n.BackgroundColor3 = T.surf2
+		n.BorderSizePixel = 0
+		n.Font = Enum.Font.GothamMedium
+		n.TextSize = 12
+		n.TextColor3 = T.text
+		n.Text = txt
+		n.Parent = gui
+		corner(n, 6)
+		stroke(n, T.accent, 1)
+		task.spawn(function()
+			task.wait(2.4)
+			n:Destroy()
+		end)
+	end
+
+	addTab("FARM")
+	addTab("PETS")
+	addTab("CLAIM")
+	addTab("LOG")
+	addTab("CONFIG")
+
+	local _, fL, fR = makePage("FARM")
+	addHeader(fL, "Throw", true)
+	addCheck(fL, "AutoThrow", "Auto throw")
+	addSlider(fL, "TopChance", "Top of the bar", 0, 100, 1, "%")
+	addSlider(fL, "ThrowDelay", "Delay between", 0, 10, 0.1, "s")
+	addCheck(fL, "SkipReveal", "Skip reveals when allowed")
+	addHeader(fL, "Strength")
+	addCheck(fL, "AutoTrain", "Auto train on the curl bar")
+	addCheck(fL, "AutoBoost", "Pop 2X bubbles")
+	addHeader(fL, "When both are on")
+	addSlider(fL, "TrainSecs", "Train for", 10, 600, 5, "s")
+	addSlider(fL, "ThrowsPerCycle", "Then throw", 1, 50, 1, "")
+	addHeader(fR, "Status", true)
+	local throwLine = addText(fR, "throws: 0")
+	local perfLine = addText(fR, "perfect: 0")
+	local lastLine = addText(fR, "last: none yet")
+	local boostLine = addText(fR, "2X bubbles: 0")
+	addHeader(fR, "Money")
+	local cashLine = addText(fR, "cash: --")
+	local gainLine = addText(fR, "this session: --")
+
+	local _, pL, pR = makePage("PETS")
+	addHeader(pL, "Pets", true)
+	addCheck(pL, "AutoHatch", "Hatch ready eggs")
+	addCheck(pL, "AutoEquip", "Equip best pets")
+	addHeader(pL, "Sell")
+	addCheck(pL, "AutoSell", "Auto sell spare pets")
+	addSlider(pL, "SellAt", "When bag has", 10, 500, 5, " pets")
+	addCheck(pL, "KeepSpecial", "Keep mutated / huge / rare")
+	addHeader(pR, "Upgrades", true)
+	addCheck(pR, "AutoBar", "Buy next curl bar")
+	addCheck(pR, "AutoSlot", "Buy pet slots (cash)")
+	addHeader(pR, "Status")
+	local buyLine = addText(pR, "next: --")
+	local boughtLine = addText(pR, "bought: 0 bars, 0 slots")
+	local petLine = addText(pR, "hatched: 0")
+	local soldLine = addText(pR, "sold: 0")
+	local bagLine = addText(pR, "bag: --")
+
+	local _, gL, gR = makePage("CLAIM")
+	addHeader(gL, "Free rewards", true)
+	addCheck(gL, "ClaimGifts", "Playtime gifts")
+	addCheck(gL, "ClaimDaily", "Daily reward")
+	addCheck(gL, "ClaimQuests", "Daily quests")
+	addCheck(gL, "ClaimIndex", "Index rewards")
+	addCheck(gL, "ClaimAdvent", "Advent calendar")
+	addHeader(gR, "More", true)
+	addCheck(gR, "ClaimOffline", "Offline cash")
+	addCheck(gR, "ClaimFreeEgg", "Free egg (teleports)")
+	addCheck(gR, "ClaimCodes", "Live codes")
+	addHeader(gR, "Status")
+	local claimLine = addText(gR, "claims sent: 0")
+
+	-- LOG page: full width, buttons on top, monospace scroll box
+	local logPage = Instance.new("Frame")
+	logPage.Name = "LOG"
+	logPage.Size = UDim2.fromScale(1, 1)
+	logPage.BackgroundTransparency = 1
+	logPage.Visible = false
+	logPage.Parent = pageArea
+	pages["LOG"] = logPage
+	local logBar = Instance.new("Frame")
+	logBar.Size = UDim2.new(1, -32, 0, 30)
+	logBar.Position = UDim2.fromOffset(16, 12)
+	logBar.BackgroundTransparency = 1
+	logBar.Parent = logPage
+	local barLay = Instance.new("UIListLayout")
+	barLay.FillDirection = Enum.FillDirection.Horizontal
+	barLay.Padding = UDim.new(0, 8)
+	barLay.Parent = logBar
+	local function logBtn(txt, w, fn)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(w, 28)
+		b.BackgroundColor3 = T.accent
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = Color3.fromRGB(8, 14, 20)
+		b.Text = txt
+		b.Parent = logBar
+		corner(b, 6)
+		b.Activated:Connect(function()
+			pcall(fn, b)
+		end)
+		return b
+	end
+	logBtn("Copy log", 80, function()
+		if typeof(setclipboard) == "function" then
+			setclipboard(table.concat(LOGS.lines, "\n"))
+			uiNotify("log copied — paste it to me")
+		else
+			uiNotify("no setclipboard — use File: ON")
+		end
+	end)
+	logBtn("Clear", 56, function()
+		table.clear(LOGS.lines)
+		LOGS.dirty = true
+	end)
+	logBtn(LOGS.toFile and "File: ON" or "File: OFF", 76, function(b)
+		CFG.LogToFile = not CFG.LogToFile
+		LOGS.toFile = CFG.LogToFile
+		b.Text = LOGS.toFile and "File: ON" or "File: OFF"
+		saveConfig()
+		uiNotify(LOGS.toFile and ("logging to " .. LOG_FILE) or "file logging off")
+	end)
+	local autoScroll = true
+	logBtn("Follow: ON", 84, function(b)
+		autoScroll = not autoScroll
+		b.Text = autoScroll and "Follow: ON" or "Follow: OFF"
+	end)
+	-- second row: category filter + verbose
+	local logBar2 = Instance.new("Frame")
+	logBar2.Size = UDim2.new(1, -32, 0, 30)
+	logBar2.Position = UDim2.fromOffset(16, 46)
+	logBar2.BackgroundTransparency = 1
+	logBar2.Parent = logPage
+	local barLay2 = Instance.new("UIListLayout")
+	barLay2.FillDirection = Enum.FillDirection.Horizontal
+	barLay2.Padding = UDim.new(0, 8)
+	barLay2.Parent = logBar2
+	local function logBtn2(txt, w, fn)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(w, 28)
+		b.BackgroundColor3 = T.surf2
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = T.text
+		b.Text = txt
+		b.Parent = logBar2
+		corner(b, 6)
+		stroke(b, T.line, 1)
+		b.Activated:Connect(function()
+			pcall(fn, b)
+		end)
+		return b
+	end
+	local FILTERS = { "ALL", "THROW", "TRAIN", "PET", "SELL", "BUY", "CLAIM", "NET", "GAME", "SET", "ERR" }
+	local filterIdx = 1
+	logBtn2("Show: ALL", 110, function(b)
+		filterIdx = filterIdx % #FILTERS + 1
+		LOGS.filter = FILTERS[filterIdx]
+		b.Text = "Show: " .. LOGS.filter
+		LOGS.dirty = true
+	end)
+	logBtn2(LOGS.verbose and "Verbose: ON" or "Verbose: OFF", 110, function(b)
+		LOGS.verbose = not LOGS.verbose
+		b.Text = LOGS.verbose and "Verbose: ON" or "Verbose: OFF"
+		logLine("[SET] verbose =", tostring(LOGS.verbose))
+	end)
+	local countLbl = Instance.new("TextLabel")
+	countLbl.Size = UDim2.fromOffset(150, 28)
+	countLbl.BackgroundTransparency = 1
+	countLbl.Font = Enum.Font.Gotham
+	countLbl.TextSize = 11
+	countLbl.TextColor3 = T.dim
+	countLbl.TextXAlignment = Enum.TextXAlignment.Left
+	countLbl.Text = ""
+	countLbl.Parent = logBar2
+
+	local logBox = Instance.new("ScrollingFrame")
+	logBox.Size = UDim2.new(1, -32, 1, -90)
+	logBox.Position = UDim2.fromOffset(16, 82)
+	logBox.BackgroundColor3 = T.bar
+	logBox.BorderSizePixel = 0
+	logBox.ScrollBarThickness = 4
+	logBox.ScrollBarImageColor3 = T.line
+	logBox.CanvasSize = UDim2.new()
+	logBox.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	logBox.Parent = logPage
+	corner(logBox, 6)
+	padAll(logBox, 8, 6, 8, 6)
+	local logText = Instance.new("TextLabel")
+	logText.Size = UDim2.new(1, 0, 0, 0)
+	logText.AutomaticSize = Enum.AutomaticSize.Y
+	logText.BackgroundTransparency = 1
+	logText.Font = Enum.Font.Code
+	logText.TextSize = 11
+	logText.TextColor3 = T.sub
+	logText.TextXAlignment = Enum.TextXAlignment.Left
+	logText.TextYAlignment = Enum.TextYAlignment.Top
+	logText.TextWrapped = true
+	logText.Text = ""
+	logText.Parent = logBox
+	task.spawn(function()
+		while running and gui.Parent do
+			task.wait(0.5)
+			if LOGS.dirty and logPage.Visible then
+				LOGS.dirty = false
+				-- show the newest 60 matching lines (tall labels stop drawing); Copy grabs all 1000
+				local view = {}
+				local tag = "[" .. LOGS.filter .. "]"
+				for i = #LOGS.lines, 1, -1 do
+					local ln = LOGS.lines[i]
+					if LOGS.filter == "ALL" or string.find(ln, tag, 1, true) then
+						table.insert(view, 1, ln)
+						if #view >= 60 then
+							break
+						end
+					end
+				end
+				logText.Text = table.concat(view, "\n")
+				countLbl.Text = #LOGS.lines .. " lines kept"
+				if autoScroll then
+					task.defer(function()
+						logBox.CanvasPosition = Vector2.new(0, math.max(0, logBox.AbsoluteCanvasSize.Y - logBox.AbsoluteSize.Y))
+					end)
+				end
+			end
+		end
+	end)
+
+	local _, cL, cR = makePage("CONFIG")
+	addHeader(cL, "General", true)
+	addCheck(cL, "AntiAfk", "Anti AFK")
+	addHeader(cL, "Interface")
+	addButton(cL, "Accent: " .. (CFG.Theme == "turquoise" and "Turquoise" or "Blue"), function()
+		CFG.Theme = (CFG.Theme == "turquoise") and "eulen" or "turquoise"
+		saveConfig()
+		uiNotify("accent saved, re-execute to apply")
+	end)
+	addButton(cL, "Save config", function()
+		saveConfig()
+		uiNotify("config saved")
+	end)
+	addButton(cL, "Load config", function()
+		loadConfig()
+		uiNotify("loaded, re-execute to redraw the menu")
+	end)
+	addText(cL, "Insert hides the menu")
+	addHeader(cR, "Game link", true)
+	addText(cR, "remotes: " .. (Act and "linked" or "MISSING"))
+	addText(cR, "config: " .. (Config and "linked" or "MISSING"))
+	local modeLine = addText(cR, "throw mode: --")
+	addText(cR, "build: " .. BUILD)
+	addButton(cR, "Unload", function()
+		if _G.__EggHub then
+			_G.__EggHub.destroy()
+		end
+	end)
+
+	selectTab("FARM")
+
+	-- drag
+	do
+		local dragging, dragStart, startPos = false, nil, nil
+		bar.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				dragStart = i.Position
+				startPos = win.Position
+			end
+		end)
+		table.insert(connections, UserInputService.InputChanged:Connect(function(i)
+			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				local d = i.Position - dragStart
+				win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end))
+		table.insert(connections, UserInputService.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
+			end
+		end))
+	end
+
+	local collapsed = false
+	minBtn.Activated:Connect(function()
+		collapsed = not collapsed
+		body.Visible = not collapsed
+		win.Size = collapsed and UDim2.fromOffset(560, 38) or UDim2.fromOffset(560, 420)
+	end)
+	closeBtn.Activated:Connect(function()
+		win.Visible = false
+		uiNotify("Insert to reopen")
+	end)
+	table.insert(connections, UserInputService.InputBegan:Connect(function(i, gpe)
+		if not gpe and i.KeyCode == CFG.HideKey then
+			win.Visible = not win.Visible
+		end
+	end))
+
+	task.spawn(function()
+		while running and gui.Parent do
+			task.wait(0.3)
+			local data = getData()
+			statusLbl.Text = tostring(stats.status)
+			throwLine.Text = string.format("throws: %d  ·  refused: %d", stats.throws, stats.rejected)
+			perfLine.Text = "perfect: " .. stats.perfect
+			lastLine.Text = "last: " .. tostring(stats.last)
+			boostLine.Text = "2X bubbles: " .. stats.boosts
+			buyLine.Text = "next: " .. tostring(stats.nextBuy)
+			boughtLine.Text = string.format("bought: %d bars, %d slots", stats.bars, stats.slots)
+			petLine.Text = "hatched: " .. stats.hatched
+			soldLine.Text = "sold: " .. stats.sold
+			claimLine.Text = "claims sent: " .. stats.claims
+			modeLine.Text = "throw mode: " .. (Client.native and "native" or "raw remotes")
+			if data then
+				cashLine.Text = "cash: " .. cashText(num(data.Cash))
+				bagLine.Text = "bag: " .. bagPets(data) .. " pets"
+				if stats.startCash then
+					local d = num(data.Cash) - stats.startCash
+					gainLine.Text = "this session: " .. (d < 0 and "-" or "+") .. cashText(math.abs(d))
+				end
+			end
+		end
+	end)
+
+	return gui
+end
+
+local theGui = buildMenu()
+
+-- ============================ teardown ============================
+_G.__EggHub = {
+	destroy = function()
+		running = false
+		for _, c in ipairs(connections) do
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		if benching() and trainFrom then
+			pcall(send, "bench", false)
+		end
+		pcall(function()
+			theGui:Destroy()
+		end)
+		_G.__EggHub = nil
+	end,
+	CFG = CFG,
+}
