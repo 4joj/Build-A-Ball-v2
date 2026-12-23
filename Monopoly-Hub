@@ -1,0 +1,2753 @@
+-- Monopoly Hub  ·  by 1xjo  ·  b0001
+-- Plays your seat: rolls, buys, bids, trades, builds, mortgages and ends turns.
+-- It sends only what the game's own buttons send, taken from the decompiled client:
+--   RollDiceEvent(double)   EndTurnEvent()   PurchasePrompt Yes / No buttons
+--   HouseTransactionEvent(deed, 1 buy / 0 sell)   MortgageTransactionEvent(deed) toggles
+--   AuctionResponseEvent(raise, 0 = pass)   ProposeTradeEvent(target, mine, theirs)
+--   FinalizeTradeEvent(sender, 1 / 0, wanted, offered)   ExpressPassEvent(tile)
+--   DisplayJailFreePromptEvent()   DisplayBailOutPromptEvent()
+--   DraftResponseEvent("Submit", tiles)   SantaPickEvent(slot)   FortuneRollEvent(id, total)
+--   DoubleOrNothingEvent(id, flip)
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local BUILD = "b0001"
+
+if _G.__MonopolyHub then
+	pcall(function()
+		_G.__MonopolyHub.destroy()
+	end)
+end
+
+local running = true
+local connections = {}
+
+-- ============================ log ============================
+local LOG_FILE = "MonopolyHub_log.txt"
+local LOGS = { lines = {}, max = 1000, dirty = false, toFile = false, verbose = false, filter = "ALL" }
+
+local function logLine(...)
+	local parts = {}
+	for i = 1, select("#", ...) do
+		parts[i] = tostring((select(i, ...)))
+	end
+	local line = os.date("%H:%M:%S") .. "  " .. table.concat(parts, " ")
+	table.insert(LOGS.lines, line)
+	if #LOGS.lines > LOGS.max then
+		table.remove(LOGS.lines, 1)
+	end
+	LOGS.dirty = true
+	if LOGS.toFile and typeof(appendfile) == "function" then
+		pcall(appendfile, LOG_FILE, line .. "\n")
+	end
+end
+
+-- ============================ config ============================
+local CFG = {
+	Enabled = true,
+	AutoRoll = true,
+	AutoBuy = true,
+	AutoAuction = true,
+	AutoBuild = true,
+	AutoMortgage = true, -- pay debts by mortgaging / selling, and lift mortgages later
+	AutoJail = true,
+	AutoCards = true, -- express pass, draft, Santa perks, coin flips
+	AcceptTrades = true,
+	SendTrades = true,
+	AutoEnd = true,
+	Delay = 0.8, -- seconds before each action
+	TradeGap = 4, -- turns between offers
+	RetryGap = 12, -- turns before asking for the same deed again
+	LogToFile = false,
+	Theme = "eulen",
+	HideKey = Enum.KeyCode.Insert,
+}
+
+local CONFIG_FILE = "MonopolyHub_config.json"
+local function hasFS()
+	return typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
+end
+local function saveConfig()
+	if not hasFS() then
+		return
+	end
+	local out = {}
+	for k, v in pairs(CFG) do
+		out[k] = (typeof(v) == "EnumItem") and v.Name or v
+	end
+	pcall(function()
+		writefile(CONFIG_FILE, HttpService:JSONEncode(out))
+	end)
+end
+local function loadConfig()
+	if not hasFS() then
+		return
+	end
+	pcall(function()
+		if not isfile(CONFIG_FILE) then
+			return
+		end
+		for k, v in pairs(HttpService:JSONDecode(readfile(CONFIG_FILE))) do
+			if k == "HideKey" then
+				if type(v) == "string" and Enum.KeyCode[v] then
+					CFG.HideKey = Enum.KeyCode[v]
+				end
+			elseif CFG[k] ~= nil and type(CFG[k]) == type(v) then
+				CFG[k] = v
+			end
+		end
+	end)
+end
+loadConfig()
+LOGS.toFile = CFG.LogToFile == true
+
+-- ============================ brain ============================
+local Brain = (function()
+-- MonopolyBrain  (ModuleScript, ReplicatedStorage)
+-- Pure decision logic: takes a plain-table snapshot of the game, returns a decision and
+-- a sentence explaining it. It touches no Instances, so it can be tested on its own.
+--
+-- How it decides: every option is applied to a copy of the position, the position is
+-- scored for every player, and the option with the best share of the total wins.
+--   score(player) = cash + rent it expects to collect over the horizon
+--                 + chance-weighted value of sets it could still complete
+--                 + resale value of what it owns - expected cost of rent it cannot pay
+--   share(player) = score^GAMMA / sum of everyone's score^GAMMA
+-- Denying an opponent a set therefore counts as a gain without needing a special rule.
+
+local Brain = {}
+
+Brain.Params = {
+	HORIZON = 18, -- rounds of future rent that count
+	GAMMA = 1.3,
+	CASH = 0.7, -- worth of a dollar in hand compared with a dollar of expected rent
+	DEED = 0.6, -- standing worth of any deed (trading and blocking power), times its price
+	RESALE = 0.35, -- weight of mortgage / resale value on top of rent value
+	Q_UNOWNED = 0.42, -- chance of eventually getting a missing deed the bank still holds
+	Q_OWNED = 0.30, -- same, when another player holds it
+	RISK = 1.6, -- how much a dollar of unpayable rent costs
+	RISK_ROLLS = 5, -- rolls of danger looked at beyond the next one
+	FUTURE_CASH = 150, -- income assumed when judging what can still be built
+	TEMPO = 500, -- a building plan this many dollars out of reach is worth half
+	SET_RENT_MULT = 2, -- rent on an unbuilt full set. Standard rule, not visible in the client
+	JAIL_FINE = 50, -- shown on the game's Bail Out button
+	GO_CASH = 200,
+	TRADE_MARGIN = 0.004, -- share a trade must gain before it is accepted
+	OFFER_MARGIN = 0.006, -- share a trade must gain before it is offered
+	HUMAN_EDGE = 1.12, -- how much better than even an offer to a person must look to them
+}
+
+local TRACK = 40
+local ROLLS = 1.19 -- rolls per turn once doubles are counted
+local JAIL = 10
+
+local DICE = {}
+for a = 1, 6 do
+	for b = 1, 6 do
+		DICE[a + b] = (DICE[a + b] or 0) + 1 / 36
+	end
+end
+
+-- ============================ board ============================
+-- Built from the game's PropertyReference, so custom prices and shuffled boards work.
+function Brain.buildBoard(reference)
+	local board = { tile = {}, groups = {}, groupOf = {}, list = {}, byName = {}, pi = {} }
+	for ref = 0, TRACK - 1 do
+		local t = reference[ref]
+		if t then
+			board.tile[ref] = t
+			local key = nil
+			if t.Type == "Property" then
+				key = t.Color
+			elseif t.Type == "Railroad" or t.Type == "Utility" then
+				key = t.Type
+			end
+			if key then
+				if not board.groups[key] then
+					board.groups[key] = { key = key, refs = {}, kind = t.Type }
+					table.insert(board.list, board.groups[key])
+				end
+				table.insert(board.groups[key].refs, ref)
+				board.groupOf[ref] = board.groups[key]
+				board.byName[t.NameId] = ref
+			end
+		end
+	end
+
+	-- long-run landing chance per roll, with the standard card moves
+	local function nearest(from, kind)
+		for d = 1, TRACK do
+			local r = (from + d) % TRACK
+			if board.tile[r] and board.tile[r].Type == kind then
+				return r
+			end
+		end
+		return from
+	end
+	local fixed = {
+		board.byName.Boardwalk or 39,
+		0,
+		board.byName.Illinois or 24,
+		board.byName.StCharles or 11,
+		board.byName.Reading or 5,
+	}
+	local p = {}
+	for r = 0, TRACK - 1 do
+		p[r] = 1 / TRACK
+	end
+	local land = {}
+	for _ = 1, 60 do
+		local stop = {}
+		for r = 0, TRACK - 1 do
+			land[r], stop[r] = 0, 0
+		end
+		local function arrive(r, w, depth)
+			land[r] = land[r] + w
+			local kind = board.tile[r] and board.tile[r].Type
+			if kind == "GoToJail" then
+				stop[JAIL] = stop[JAIL] + w
+			elseif kind == "Chance" and depth < 3 then
+				for _, to in ipairs(fixed) do
+					arrive(to, w / 16, depth + 1)
+				end
+				arrive(nearest(r, "Railroad"), 2 * w / 16, depth + 1)
+				arrive(nearest(r, "Utility"), w / 16, depth + 1)
+				arrive((r - 3) % TRACK, w / 16, depth + 1)
+				stop[JAIL] = stop[JAIL] + w / 16
+				stop[r] = stop[r] + 6 * w / 16
+			elseif kind == "Community" and depth < 3 then
+				arrive(0, w / 16, depth + 1)
+				stop[JAIL] = stop[JAIL] + w / 16
+				stop[r] = stop[r] + 14 * w / 16
+			else
+				stop[r] = stop[r] + w
+			end
+		end
+		for r = 0, TRACK - 1 do
+			for d, chance in pairs(DICE) do
+				arrive((r + d) % TRACK, p[r] * chance, 0)
+			end
+		end
+		p = stop
+	end
+	for r = 0, TRACK - 1 do
+		board.pi[r] = land[r]
+	end
+	return board
+end
+
+-- ============================ rules helpers ============================
+local function countOwned(S, i, group)
+	local n = 0
+	for _, r in ipairs(group.refs) do
+		if S.O[r] == i then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+local function rentAt(S, i, ref, houses, owned)
+	local P = Brain.Params
+	local t = S.board.tile[ref]
+	local rent
+	if t.Type == "Property" then
+		if houses > 0 then
+			rent = t.Rent[houses + 1]
+		else
+			rent = t.Rent[1]
+			if owned == #S.board.groupOf[ref].refs then
+				rent = rent * P.SET_RENT_MULT
+			end
+		end
+	elseif t.Type == "Railroad" then
+		rent = t.Rent[owned] or t.Rent[#t.Rent]
+	else
+		rent = 7 * (owned >= 2 and 10 or 4) * (S.utilityBoost and 4 or 1)
+	end
+	if S.P[i].perk == "Landlord" then
+		rent = rent * 1.1
+	end
+	return rent
+end
+
+local function houseCost(S, i, ref)
+	local cost = S.board.tile[ref].HouseCost
+	local perk = S.P[i].perk
+	if perk == "Contractor" then
+		return math.ceil(cost * 0.7 - 1e-6)
+	end
+	if perk == "PropertyTycoon" then
+		local g = S.board.groupOf[ref]
+		if countOwned(S, i, g) < #g.refs then
+			return math.ceil(cost * 1.5 - 1e-6)
+		end
+	end
+	return cost
+end
+
+local function nextRoll(S, j)
+	-- chance of landing on each tile with player j's next roll
+	local out = {}
+	local p = S.P[j]
+	local dir = S.reverse and -1 or 1
+	local scale = p.jailed and 0.45 or 1
+	for d, chance in pairs(DICE) do
+		out[(p.pos + d * dir) % TRACK] = chance * scale
+	end
+	return out
+end
+
+-- things that do not change while options are being compared
+local function prepare(S)
+	if S.near then
+		return
+	end
+	S.near, S.ids = {}, {}
+	for i in pairs(S.P) do
+		table.insert(S.ids, i)
+		S.near[i] = nextRoll(S, i)
+	end
+	table.sort(S.ids)
+	S.w = {}
+	for _, i in ipairs(S.ids) do
+		S.w[i] = {}
+		for ref in pairs(S.board.groupOf) do
+			local w = 0
+			for _, j in ipairs(S.ids) do
+				if j ~= i then
+					w = w + (Brain.Params.HORIZON * ROLLS - 1) * S.board.pi[ref] + (S.near[j][ref] or 0)
+				end
+			end
+			S.w[i][ref] = w
+		end
+	end
+	S.unowned = 0
+	for ref in pairs(S.board.groupOf) do
+		if not S.O[ref] then
+			S.unowned = S.unowned + 1
+		end
+	end
+end
+
+-- ============================ scoring ============================
+-- collectable: nobody can pay more rent than they are worth
+local function payCap(S, i)
+	local best = 0
+	for _, j in ipairs(S.ids) do
+		if j ~= i then
+			best = math.max(best, S.worth[j])
+		end
+	end
+	return math.max(best, 200)
+end
+
+local function measureWorth(S)
+	S.worth = {}
+	for _, i in ipairs(S.ids) do
+		S.worth[i] = math.max(S.P[i].cash, 0)
+	end
+	for ref, i in pairs(S.O) do
+		local t = S.board.tile[ref]
+		if not S.M[ref] then
+			S.worth[i] = S.worth[i] + t.Mortgage
+		end
+		local h = S.H[ref] or 0
+		if h > 0 then
+			S.worth[i] = S.worth[i] + h * t.HouseCost / 2
+		end
+	end
+end
+
+local function setIncome(S, i, g, level, owned, cap)
+	local sum = 0
+	for _, r in ipairs(g.refs) do
+		if S.O[r] == i and not S.M[r] then
+			local h = math.max(S.H[r] or 0, level)
+			sum = sum + S.w[i][r] * math.min(rentAt(S, i, r, h, owned), cap)
+		end
+	end
+	return sum
+end
+
+-- best plan for a full set: what it earns now, or after building to some level, with
+-- plans that are not affordable yet marked down by how far away they are
+local function setValue(S, i, g, budget, cap)
+	local P = Brain.Params
+	local n = #g.refs
+	local best, bestCost = 0, 0
+	for level = 0, 5 do
+		local cost, income = 0, 0
+		for _, r in ipairs(g.refs) do
+			local h = S.H[r] or 0
+			if level > h then
+				cost = cost + (level - h) * houseCost(S, i, r)
+				h = level
+			end
+			if S.M[r] and S.O[r] == i then
+				cost = cost + S.board.tile[r].Mortgage * 1.1
+			end
+			income = income + S.w[i][r] * math.min(rentAt(S, i, r, h, n), cap)
+		end
+		local v = income
+		if cost > 0 then
+			v = (income - cost * P.CASH) * 0.92
+			local gap = cost - math.max(budget, 0)
+			if gap > 0 and v > 0 then
+				v = v / (1 + gap / P.TEMPO)
+			end
+		end
+		if v > best then
+			best, bestCost = v, math.min(cost, math.max(budget, 0))
+		end
+	end
+	return best, bestCost
+end
+
+local function score(S, i)
+	local P = Brain.Params
+	local me = S.P[i]
+	local cap = payCap(S, i)
+	local total = me.cash * P.CASH
+	local budget = me.cash - 100 + P.FUTURE_CASH
+
+	for _, g in ipairs(S.board.list) do
+		local owned = countOwned(S, i, g)
+		if owned > 0 then
+			local n = #g.refs
+			for _, r in ipairs(g.refs) do
+				if S.O[r] == i then
+					local t = S.board.tile[r]
+					if S.M[r] then
+						total = total + t.Mortgage * 0.25 + t.Price * P.DEED * 0.5
+					else
+						total = total + t.Mortgage * P.RESALE + t.Price * P.DEED
+					end
+					total = total + (S.H[r] or 0) * (t.HouseCost or 0) * 0.5 * P.RESALE
+				end
+			end
+
+			if g.kind ~= "Property" then
+				total = total + setIncome(S, i, g, 0, owned, cap)
+			elseif owned == n then
+				local best, bestCost = setValue(S, i, g, budget, cap)
+				budget = budget - bestCost
+				total = total + best
+			else
+				total = total + setIncome(S, i, g, 0, owned, cap)
+				-- option value: what the finished set would add, times the odds of finishing it
+				local odds = 1
+				for _, r in ipairs(g.refs) do
+					local o = S.O[r]
+					if not o then
+						odds = odds * P.Q_UNOWNED
+					elseif o ~= i then
+						odds = odds * P.Q_OWNED
+					end
+				end
+				total = total + odds * setValue(S, i, g, budget, cap)
+			end
+		end
+	end
+
+	-- danger: rent this player could be asked for and would not have in cash
+	local discount = me.perk == "Insurance" and 0.75 or 1
+	local near, pain = S.near[i], 0
+	for ref, o in pairs(S.O) do
+		if o ~= i and not S.M[ref] then
+			local rent = S.rent[ref] * discount
+			if rent > me.cash then
+				pain = pain + (rent - me.cash) * ((near[ref] or 0) + P.RISK_ROLLS * S.board.pi[ref])
+			end
+		end
+	end
+	return math.max(total - P.RISK * pain, 40)
+end
+
+local function currentRents(S)
+	S.rent = {}
+	for ref, i in pairs(S.O) do
+		S.rent[ref] = S.M[ref] and 0 or rentAt(S, i, ref, S.H[ref] or 0, countOwned(S, i, S.board.groupOf[ref]))
+	end
+end
+
+-- share of the game each player holds
+function Brain.shares(S)
+	prepare(S)
+	measureWorth(S)
+	currentRents(S)
+	local raw, sum = {}, 0
+	S.points = {}
+	for _, i in ipairs(S.ids) do
+		S.points[i] = score(S, i)
+		raw[i] = S.points[i] ^ Brain.Params.GAMMA
+		sum = sum + raw[i]
+	end
+	for i, v in pairs(raw) do
+		raw[i] = v / sum
+	end
+	return raw
+end
+
+local function shareOf(S, i)
+	return Brain.shares(S)[i]
+end
+
+-- run fn with changes applied, then put everything back
+local function whatIf(S, change, undo)
+	change()
+	local s = Brain.shares(S)
+	undo()
+	return s
+end
+
+local function pct(x)
+	return string.format("%.1f%%", x * 100)
+end
+
+local function money(x)
+	return "$" .. tostring(math.floor(x + 0.5))
+end
+
+-- ============================ buying ============================
+local function shareIfOwned(S, who, ref, price)
+	local p = S.P[who]
+	return whatIf(S, function()
+		S.O[ref] = who
+		p.cash = p.cash - price
+	end, function()
+		S.O[ref] = nil
+		p.cash = p.cash + price
+	end)
+end
+
+-- who would want this deed most if I leave it?
+local function rivalFor(S, ref, price)
+	local bestJ, bestGain
+	local base = Brain.shares(S)
+	for _, j in ipairs(S.ids) do
+		if j ~= S.me and S.P[j].cash >= price then
+			local gain = shareIfOwned(S, j, ref, price)[j] - base[j]
+			if not bestGain or gain > bestGain then
+				bestJ, bestGain = j, gain
+			end
+		end
+	end
+	return bestJ, base
+end
+
+function Brain.purchase(S, ref, price)
+	local me = S.me
+	local name = S.board.tile[ref].Name
+	if S.P[me].cash < price then
+		return false, "cannot afford " .. name
+	end
+	local rival, base = rivalFor(S, ref, price)
+	local buy = shareIfOwned(S, me, ref, price)[me]
+	local skip = base[me]
+	if rival then
+		-- a deed left alone goes to auction, or is bought by whoever lands on it next
+		local lost = shareIfOwned(S, rival, ref, S.auctions and math.floor(price * 0.7) or price)[me]
+		local chance = S.auctions and 0.9 or 0.5
+		skip = skip * (1 - chance) + lost * chance
+	end
+	return buy > skip,
+		string.format("%s for %s: buying gives %s of the game, passing %s", name, money(price), pct(buy), pct(skip))
+end
+
+function Brain.auctionLimit(S, ref)
+	local me = S.me
+	local cash = S.P[me].cash
+	local rival = rivalFor(S, ref, 1)
+	local lo, hi = 0, cash
+	while hi - lo > 1 do
+		local mid = math.floor((lo + hi) / 2)
+		local win = shareIfOwned(S, me, ref, mid)[me]
+		local lose
+		if rival then
+			lose = shareIfOwned(S, rival, ref, math.min(mid, S.P[rival].cash))[me]
+		else
+			lose = shareOf(S, me)
+		end
+		if win > lose then
+			lo = mid
+		else
+			hi = mid
+		end
+	end
+	return lo
+end
+
+-- the game accepts raises of 1, 10 or 100
+function Brain.auction(S, ref, bid)
+	local limit = Brain.auctionLimit(S, ref)
+	local room = limit - bid
+	local name = S.board.tile[ref].Name
+	if room < 1 then
+		return false, string.format("%s auction at %s: my limit is %s, passing", name, money(bid), money(limit))
+	end
+	local raise = 1
+	if room >= 100 and bid + 100 <= S.board.tile[ref].Price * 0.5 then
+		raise = 100
+	elseif room >= 10 then
+		raise = 10
+	end
+	return raise, string.format("%s auction at %s: worth up to %s to me, raising %d", name, money(bid), money(limit), raise)
+end
+
+-- ============================ building ============================
+local function buildable(S, i, g)
+	if g.kind ~= "Property" or countOwned(S, i, g) < #g.refs then
+		return false
+	end
+	for _, r in ipairs(g.refs) do
+		if S.M[r] then
+			return false
+		end
+	end
+	return true
+end
+
+-- one house at a time, always on the lowest property, so the set stays even
+local function lowest(S, g, i)
+	local pick
+	for _, r in ipairs(g.refs) do
+		if S.O[r] == i and not S.M[r] then
+			local h = S.H[r] or 0
+			-- on a tie build the dearest street first
+			if h < 5 and (not pick or h < (S.H[pick] or 0) or (h == (S.H[pick] or 0) and S.board.tile[r].Rent[4] >= S.board.tile[pick].Rent[4])) then
+				pick = r
+			end
+		end
+	end
+	return pick
+end
+
+function Brain.build(S)
+	local me = S.me
+	local cart, notes = {}, {}
+	local start = shareOf(S, me)
+	local now = start
+	for _ = 1, 12 do
+		local best
+		for _, g in ipairs(S.board.list) do
+			local tycoon = S.P[me].perk == "PropertyTycoon" and g.kind == "Property" and countOwned(S, me, g) > 0
+			if buildable(S, me, g) or tycoon then
+				local added, spent = {}, 0
+				for _ = 1, #g.refs * 5 do
+					local r = lowest(S, g, me)
+					local cost = r and houseCost(S, me, r)
+					if not r or cost > S.P[me].cash then
+						break
+					end
+					S.H[r] = (S.H[r] or 0) + 1
+					S.P[me].cash = S.P[me].cash - cost
+					spent = spent + cost
+					table.insert(added, r)
+					local s = shareOf(S, me)
+					if s > now + 1e-5 and (not best or s > best.share) then
+						best = { share = s, refs = {}, spent = spent, group = g }
+						for k, v in ipairs(added) do
+							best.refs[k] = v
+						end
+					end
+				end
+				for _, r in ipairs(added) do
+					S.H[r] = S.H[r] - 1
+				end
+				S.P[me].cash = S.P[me].cash + spent
+			end
+		end
+		if not best then
+			break
+		end
+		for _, r in ipairs(best.refs) do
+			S.H[r] = (S.H[r] or 0) + 1
+			cart[r] = (cart[r] or 0) + 1
+		end
+		S.P[me].cash = S.P[me].cash - best.spent
+		now = best.share
+		table.insert(notes, #best.refs .. " on " .. best.group.key .. " for " .. money(best.spent))
+	end
+	if #notes == 0 then
+		return nil, "nothing worth building with " .. money(S.P[me].cash) .. " in hand"
+	end
+	return cart,
+		string.format("build %s, keep %s: %s -> %s", table.concat(notes, ", "), money(S.P[me].cash), pct(start), pct(now))
+end
+
+function Brain.unmortgage(S)
+	local me = S.me
+	local picks, names = {}, {}
+	local now = shareOf(S, me)
+	while true do
+		local best, bestShare, bestCost
+		for r, o in pairs(S.O) do
+			if o == me and S.M[r] then
+				local cost = math.ceil(S.board.tile[r].Mortgage * 1.1)
+				if cost <= S.P[me].cash then
+					local s = whatIf(S, function()
+						S.M[r] = nil
+						S.P[me].cash = S.P[me].cash - cost
+					end, function()
+						S.M[r] = true
+						S.P[me].cash = S.P[me].cash + cost
+					end)[me]
+					if s > now + 1e-5 and (not bestShare or s > bestShare) then
+						best, bestShare, bestCost = r, s, cost
+					end
+				end
+			end
+		end
+		if not best then
+			break
+		end
+		S.M[best] = nil
+		S.P[me].cash = S.P[me].cash - bestCost
+		now = bestShare
+		table.insert(picks, best)
+		table.insert(names, S.board.tile[best].Name)
+	end
+	if #picks == 0 then
+		return nil, "no mortgage worth lifting"
+	end
+	return picks, "lift mortgages on " .. table.concat(names, ", ")
+end
+
+-- ============================ debt ============================
+-- Raise cash with the smallest loss of position per dollar.
+function Brain.debt(S)
+	local me = S.me
+	local out = { mortgages = {}, sales = {} }
+	local notes = {}
+	local owed = -S.P[me].cash
+	while S.P[me].cash < 0 do
+		local base = shareOf(S, me)
+		local best
+		for r, o in pairs(S.O) do
+			if o == me and not S.M[r] then
+				local t = S.board.tile[r]
+				local g = S.board.groupOf[r]
+				local most, built = 0, false
+				if g.kind == "Property" then
+					for _, q in ipairs(g.refs) do
+						if S.O[q] == me then
+							most = math.max(most, S.H[q] or 0)
+							built = built or (S.H[q] or 0) > 0
+						end
+					end
+				end
+				local h = S.H[r] or 0
+				local option
+				if h > 0 and h == most then
+					option = { ref = r, sale = true, cash = math.floor(t.HouseCost / 2) }
+				elseif not built then
+					option = { ref = r, sale = false, cash = t.Mortgage }
+				end
+				if option then
+					local s = whatIf(S, function()
+						S.P[me].cash = S.P[me].cash + option.cash
+						if option.sale then
+							S.H[r] = h - 1
+						else
+							S.M[r] = true
+						end
+					end, function()
+						S.P[me].cash = S.P[me].cash - option.cash
+						if option.sale then
+							S.H[r] = h
+						else
+							S.M[r] = nil
+						end
+					end)[me]
+					local useful = math.min(option.cash, -S.P[me].cash)
+					option.rate = (s - base) / useful
+					if not best or option.rate > best.rate then
+						best = option
+					end
+				end
+			end
+		end
+		if not best then
+			return out, "bankrupt: nothing left to sell"
+		end
+		S.P[me].cash = S.P[me].cash + best.cash
+		local name = S.board.tile[best.ref].Name
+		if best.sale then
+			S.H[best.ref] = S.H[best.ref] - 1
+			out.sales[best.ref] = (out.sales[best.ref] or 0) + 1
+			table.insert(notes, "sell a house on " .. name)
+		else
+			S.M[best.ref] = true
+			table.insert(out.mortgages, best.ref)
+			table.insert(notes, "mortgage " .. name)
+		end
+	end
+	return out, "owe " .. money(owed) .. ": " .. table.concat(notes, ", ")
+end
+
+-- ============================ movement ============================
+-- average cost (-) or gain (+) of landing according to a chance table
+local function landingValue(S, chances)
+	local me = S.me
+	local cash = S.P[me].cash
+	Brain.shares(S)
+	local v = 0
+	for ref, chance in pairs(chances) do
+		local t = S.board.tile[ref]
+		local o = S.O[ref]
+		if o and o ~= me then
+			local rent = S.rent[ref]
+			v = v - chance * (rent + math.max(0, rent - cash))
+		elseif not o and S.board.groupOf[ref] and cash >= t.Price then
+			v = v + chance * t.Price * 0.6
+		elseif t and (t.Type == "IncomeTax" or t.Type == "LuxuryTax") then
+			v = v - chance * (t.Amount or 100)
+		end
+	end
+	return v
+end
+
+function Brain.leaveJail(S, fee)
+	local me = S.me
+	prepare(S)
+	if S.P[me].cash < fee then
+		return false, "cannot pay to leave jail"
+	end
+	local near = {}
+	for d, chance in pairs(DICE) do
+		near[(S.P[me].pos + d) % TRACK] = chance
+	end
+	-- two and a bit rolls are lost by sitting still
+	local gain = landingValue(S, near) + 1.2 * landingValue(S, S.board.pi) + 2.2 * Brain.Params.GO_CASH * 7 / TRACK
+	return gain > fee,
+		string.format("%d deeds unsold, moving is worth %s against a cost of %s", S.unowned, money(gain), money(fee))
+end
+
+function Brain.doubleRoll(S)
+	-- "2x ROLL" is read as moving twice the dice total
+	prepare(S)
+	local dir = S.reverse and -1 or 1
+	local once, twice = {}, {}
+	local pos = S.P[S.me].pos
+	local go1, go2 = 0, 0
+	for d, chance in pairs(DICE) do
+		once[(pos + d * dir) % TRACK] = chance
+		twice[(pos + 2 * d * dir) % TRACK] = chance
+		if pos + d >= TRACK then
+			go1 = go1 + chance
+		end
+		if pos + 2 * d >= TRACK then
+			go2 = go2 + chance
+		end
+	end
+	local a = landingValue(S, once) + go1 * Brain.Params.GO_CASH
+	local b = landingValue(S, twice) + go2 * Brain.Params.GO_CASH
+	return b > a, string.format("normal roll worth %s, doubled %s", money(a), money(b))
+end
+
+-- Fortune's Favor: name the total of the next roll
+function Brain.chooseRoll(S, doubled)
+	local base = shareOf(S, S.me)
+	local dir = S.reverse and -1 or 1
+	local pos = S.P[S.me].pos
+	local best, bestValue, where
+	for total = 2, 12 do
+		local steps = doubled and total * 2 or total
+		local ref = (pos + steps * dir) % TRACK
+		local t = S.board.tile[ref]
+		local value = landingValue(S, { [ref] = 1 })
+		if pos + steps * dir >= TRACK then
+			value = value + Brain.Params.GO_CASH
+		end
+		if S.board.groupOf[ref] and not S.O[ref] and S.P[S.me].cash >= t.Price then
+			-- weigh a purchase by what it does for my position, not by its price tag
+			value = value + (shareIfOwned(S, S.me, ref, t.Price)[S.me] - base) * 4000
+		elseif t and t.Type == "GoToJail" then
+			value = value - 60
+		end
+		if not bestValue or value > bestValue then
+			best, bestValue, where = total, value, t and (t.Name or t.Type) or "tile " .. ref
+		end
+	end
+	return best, string.format("roll %d to reach %s", best, where)
+end
+
+-- Card Draft: pick the deeds that help most, inside the game's limits
+function Brain.draft(S, options, limit, cash)
+	local me = S.me
+	local picks, names, colors, rails = {}, {}, {}, 0
+	S.P[me].cash = cash or S.P[me].cash
+	local start = shareOf(S, me)
+	local now = start
+	while #picks < limit do
+		local best, bestShare
+		for _, card in ipairs(options) do
+			local ref = card.ReferenceNumber
+			local g = S.board.groupOf[ref]
+			local ok = g and not S.O[ref] and S.P[me].cash >= card.Price
+			if ok and g.kind == "Property" and colors[g.key] then
+				ok = false
+			elseif ok and g.kind == "Railroad" and rails >= 2 then
+				ok = false
+			end
+			if ok then
+				local s = shareIfOwned(S, me, ref, card.Price)[me]
+				if s > now and (not bestShare or s > bestShare) then
+					best, bestShare = card, s
+				end
+			end
+		end
+		if not best then
+			break
+		end
+		local g = S.board.groupOf[best.ReferenceNumber]
+		colors[g.key] = true
+		rails = rails + (g.kind == "Railroad" and 1 or 0)
+		S.O[best.ReferenceNumber] = me
+		S.P[me].cash = S.P[me].cash - best.Price
+		now = bestShare
+		table.insert(picks, best.ReferenceNumber)
+		table.insert(names, S.board.tile[best.ReferenceNumber].Name)
+	end
+	return picks, string.format("draft %s: %s -> %s", #names > 0 and table.concat(names, ", ") or "nothing", pct(start), pct(now))
+end
+
+function Brain.expressPass(S)
+	local me = S.me
+	local base = shareOf(S, me)
+	local best, bestShare
+	for _, r in ipairs(S.board.groups.Railroad.refs) do
+		local pos = S.P[me].pos
+		local passes = S.reverse and pos < r or (not S.reverse and pos >= r)
+		local bonus = passes and not S.reverse and Brain.Params.GO_CASH or 0
+		S.P[me].cash = S.P[me].cash + bonus
+		local s
+		local o = S.O[r]
+		if not o and S.P[me].cash >= S.board.tile[r].Price then
+			s = shareIfOwned(S, me, r, S.board.tile[r].Price)[me]
+		elseif o and o ~= me then
+			local rent = S.rent[r]
+			s = whatIf(S, function()
+				S.P[me].cash = S.P[me].cash - rent
+				S.P[o].cash = S.P[o].cash + rent
+			end, function()
+				S.P[me].cash = S.P[me].cash + rent
+				S.P[o].cash = S.P[o].cash - rent
+			end)[me]
+		else
+			s = shareOf(S, me)
+		end
+		S.P[me].cash = S.P[me].cash - bonus
+		if not bestShare or s > bestShare then
+			best, bestShare = r, s
+		end
+	end
+	return best, string.format("ride to %s: %s -> %s", S.board.tile[best].Name, pct(base), pct(bestShare))
+end
+
+-- ============================ trading ============================
+-- offer = { from, to, give = {refs}, take = {refs}, cash = paid by `from` (negative = received),
+--           giveExtra, takeExtra = value of cards / items }
+local function applyTrade(S, t, sign)
+	local a, b = t.from, t.to
+	if sign < 0 then
+		a, b = b, a
+	end
+	for _, r in ipairs(t.give) do
+		S.O[r] = b
+	end
+	for _, r in ipairs(t.take) do
+		S.O[r] = a
+	end
+	local flow = t.cash + (t.giveExtra or 0) - (t.takeExtra or 0)
+	S.P[t.from].cash = S.P[t.from].cash - flow * sign
+	S.P[t.to].cash = S.P[t.to].cash + flow * sign
+end
+
+local function sharesAfter(S, t)
+	applyTrade(S, t, 1)
+	local s = Brain.shares(S)
+	applyTrade(S, t, -1)
+	return s
+end
+
+local function describe(S, t)
+	local function side(refs, cash)
+		local parts = {}
+		if cash > 0 then
+			table.insert(parts, money(cash))
+		end
+		for _, r in ipairs(refs) do
+			table.insert(parts, S.board.tile[r].Name)
+		end
+		return #parts > 0 and table.concat(parts, " + ") or "nothing"
+	end
+	return side(t.give, math.max(t.cash, 0)), side(t.take, math.max(-t.cash, 0))
+end
+
+function Brain.judgeTrade(S, t)
+	local me = S.me
+	local base = Brain.shares(S)
+	local after = sharesAfter(S, t)
+	local gain = after[me] - base[me]
+	local fromSide, toSide = describe(S, t)
+	local broke = S.P[me].cash + (t.to == me and t.cash or -t.cash) < 0
+	return gain > Brain.Params.TRADE_MARGIN and not broke,
+		string.format(
+			"they give %s for %s: my share %s -> %s, theirs %s -> %s",
+			fromSide, toSide, pct(base[me]), pct(after[me]), pct(base[t.from]), pct(after[t.from])
+		)
+end
+
+-- What the game's stock bot thinks a deed is worth (BotHandler.propValueWithInfo).
+local function classicValue(S, i, ref)
+	local t = S.board.tile[ref]
+	local g = S.board.groupOf[ref]
+	local n = countOwned(S, i, g)
+	if S.O[ref] ~= i then
+		n = n + 1
+	end
+	if n == 1 then
+		return t.Price * 1.25
+	end
+	local k
+	if g.kind == "Railroad" then
+		k = 1.85
+	elseif g.kind == "Utility" then
+		k = 1.65
+	else
+		k = #g.refs == 2 and 4.25 or 2.25
+	end
+	return t.Price * (n - 1) * k
+end
+
+-- Will the other side say yes? Stock bots follow a known formula. A person looks at
+-- whether their own position improves and the prices look fair. Another Master seat also
+-- weighs what it does for everybody else. Call right after sharesAfter.
+local function wouldAccept(S, t, base, after)
+	local j = t.to
+	if S.P[j].cash + t.cash < 0 then
+		return false
+	end
+	local gets, gives = math.max(t.cash, 0), math.max(-t.cash, 0)
+	for _, r in ipairs(t.give) do
+		gets = gets + classicValue(S, j, r)
+	end
+	for _, r in ipairs(t.take) do
+		gives = gives + classicValue(S, j, r)
+	end
+	if S.P[j].mind == "Classic" then
+		return gives * 0.95 <= gets
+	end
+	if S.P[j].mind == "Master" then
+		return after[j] - base[j] > Brain.Params.TRADE_MARGIN * 1.25
+	end
+	return S.points[j] > S.before[j] * 1.02 and gets >= gives * Brain.Params.HUMAN_EDGE
+end
+
+local function tradeable(S, ref)
+	for _, q in ipairs(S.board.groupOf[ref].refs) do
+		if (S.H[q] or 0) > 0 then
+			return false
+		end
+	end
+	return true
+end
+
+function Brain.propose(S, blocked)
+	local me = S.me
+	local base = Brain.shares(S)
+	S.before = S.points
+	local best
+
+	local mine, theirs = {}, {}
+	for r, o in pairs(S.O) do
+		if tradeable(S, r) then
+			if o == me then
+				table.insert(mine, r)
+			else
+				theirs[o] = theirs[o] or {}
+				table.insert(theirs[o], r)
+			end
+		end
+	end
+	table.sort(mine)
+
+	local function consider(j, give, take)
+		-- acceptance only gets easier as I pay more, so search for the cheapest yes
+		local t = { from = me, to = j, give = give, take = take, cash = 0 }
+		local lo, hi = -math.max(S.P[j].cash - 50, 0), math.max(S.P[me].cash - 20, 0)
+		lo, hi = math.ceil(lo / 10), math.floor(hi / 10)
+		if lo > hi then
+			return
+		end
+		if S.breathe then
+			S.breathe()
+		end
+		-- not worth pricing if even the cheapest version does not beat the best so far
+		t.cash = lo * 10
+		local after = sharesAfter(S, t)
+		if after[me] - base[me] <= math.max(Brain.Params.OFFER_MARGIN, best and best.gain or 0) then
+			return
+		end
+		t.cash = hi * 10
+		after = sharesAfter(S, t)
+		if not wouldAccept(S, t, base, after) then
+			return
+		end
+		while lo < hi do
+			local mid = math.floor((lo + hi) / 2)
+			t.cash = mid * 10
+			after = sharesAfter(S, t)
+			if wouldAccept(S, t, base, after) then
+				hi = mid
+			else
+				lo = mid + 1
+			end
+		end
+		t.cash = lo * 10
+		after = sharesAfter(S, t)
+		local gain = after[me] - base[me]
+		if #take == 0 then
+			-- selling outright: never below what the bank would lend on it
+			for _, r in ipairs(give) do
+				if -t.cash < S.board.tile[r].Price then
+					return
+				end
+			end
+		end
+		if gain > Brain.Params.OFFER_MARGIN and (not best or gain > best.gain) then
+			best = { trade = t, gain = gain, before = base[me], after = after[me] }
+		end
+	end
+
+	for _, j in ipairs(S.ids) do
+		-- between two equal minds one side's gain is the other's loss, so nothing would pass
+		local hopeless = #S.ids == 2 and S.P[j].mind == "Master"
+		if j ~= me and not hopeless and theirs[j] and not (blocked and blocked(j, nil)) then
+			table.sort(theirs[j])
+			local wants = {}
+			for _, r in ipairs(theirs[j]) do
+				if countOwned(S, me, S.board.groupOf[r]) > 0 and not (blocked and blocked(j, r)) then
+					table.insert(wants, r)
+				end
+			end
+			-- deeds of mine that would interest them come first
+			local chips = {}
+			for _, r in ipairs(mine) do
+				if countOwned(S, j, S.board.groupOf[r]) > 0 then
+					table.insert(chips, r)
+				end
+			end
+			for _, want in ipairs(wants) do
+				local g = S.board.groupOf[want]
+				consider(j, {}, { want })
+				local both = {}
+				for _, r in ipairs(wants) do
+					if S.board.groupOf[r] == g then
+						table.insert(both, r)
+					end
+				end
+				if #both == 2 and both[1] == want then
+					consider(j, {}, both)
+				end
+				for a, chip in ipairs(chips) do
+					if S.board.groupOf[chip] ~= g then
+						consider(j, { chip }, { want })
+						if #both == 2 and both[1] == want then
+							consider(j, { chip }, both)
+						end
+						for b = a + 1, math.min(#chips, a + 3) do
+							if S.board.groupOf[chips[b]] ~= g then
+								consider(j, { chip, chips[b] }, { want })
+							end
+						end
+					end
+				end
+			end
+			-- or simply sell them something they overvalue
+			for _, chip in ipairs(chips) do
+				consider(j, { chip }, {})
+			end
+		end
+	end
+
+	if not best then
+		return nil, "no trade that both helps me and would be accepted"
+	end
+	local give, take = describe(S, best.trade)
+	return best.trade,
+		string.format("offer %s %s for %s: my share %s -> %s", S.P[best.trade.to].name, give, take, pct(best.before), pct(best.after))
+end
+
+return Brain
+end)()
+
+-- ============================ game link ============================
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 20)
+local GameInfo = workspace:WaitForChild("GameInfo", 20)
+local PlayerInfo = workspace:WaitForChild("PlayerInfo", 20)
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local MainControl = PlayerGui:WaitForChild("MainControl", 20)
+
+local function loadModule(name)
+	local inst = ReplicatedStorage:WaitForChild(name, 10)
+	local ok, mod = pcall(require, inst)
+	if ok and type(mod) == "table" then
+		return mod
+	end
+	logLine("[ERR] could not load", name, tostring(mod))
+	return nil
+end
+
+local Reference = loadModule("PropertyReference")
+local SantaMods = loadModule("SantaModifiers")
+local linked = Remotes ~= nil and GameInfo ~= nil and PlayerInfo ~= nil and MainControl ~= nil and Reference ~= nil
+
+local stats = {
+	status = linked and "waiting for a match" or "game not found - wrong place or it updated",
+	last = "none yet",
+	shares = {},
+	bought = 0,
+	built = 0,
+	traded = 0,
+	offered = 0,
+	won = 0,
+}
+
+local function decided(tag, why)
+	stats.last = why
+	logLine("[" .. tag .. "]", why)
+end
+
+local function send(name, ...)
+	if LOGS.verbose then
+		local a = {}
+		for i = 1, select("#", ...) do
+			a[i] = tostring((select(i, ...)))
+		end
+		logLine("[NET]", name, table.concat(a, ", "))
+	end
+	Remotes[name]:FireServer(...)
+end
+
+-- press a real button so its sounds and animations still happen
+local function press(button, signal)
+	local event = button[signal]
+	if typeof(firesignal) == "function" then
+		return (pcall(firesignal, event))
+	end
+	if typeof(getconnections) == "function" then
+		local hit = false
+		for _, c in ipairs(getconnections(event)) do
+			hit = pcall(function()
+				c:Fire()
+			end) or hit
+		end
+		return hit
+	end
+	return false
+end
+
+local function waitFor(secs, test)
+	local t0 = os.clock()
+	while running and os.clock() - t0 < secs do
+		if test() then
+			return true
+		end
+		task.wait(0.05)
+	end
+	return test()
+end
+
+local function pause()
+	task.wait(CFG.Delay * (0.8 + math.random() * 0.4))
+end
+
+local function myInfo()
+	return PlayerInfo:FindFirstChild(LocalPlayer.Name)
+end
+
+local function gameOn()
+	return linked and GameInfo.GameActive.Value and myInfo() ~= nil
+end
+
+local function myTurn()
+	return gameOn() and GameInfo.CurrentPlayer.Value == LocalPlayer
+end
+
+-- ============================ reading the board ============================
+local board, boardKey
+
+local function getBoard()
+	local key = 0
+	for ref = 0, 39 do
+		local t = Reference[ref]
+		if t and t.Price then
+			key = (key * 31 + t.Price * 7 + (t.HouseCost or 1) + #t.NameId) % 1000000007
+		end
+	end
+	if key ~= boardKey then
+		board, boardKey = Brain.buildBoard(Reference), key
+	end
+	return board
+end
+
+local function snapshot()
+	local S = { P = {}, O = {}, H = {}, M = {}, board = getBoard(), folder = {}, deed = {}, player = {} }
+	local seated, any = {}, false
+	for i = 1, 6 do
+		local slot = GameInfo:FindFirstChild("Player" .. i)
+		if slot and slot.Value then
+			seated[slot.Value.Name] = slot.Value
+			any = true
+		end
+	end
+	local santa = GameInfo.Modifiers:FindFirstChild("SantasSurprise")
+	for _, folder in ipairs(PlayerInfo:GetChildren()) do
+		local owned = folder:FindFirstChild("OwnedProperties")
+		local mine = folder.Name == LocalPlayer.Name
+		local skip = folder:HasTag("Resource") or folder.Name == "Template" or (any and not seated[folder.Name])
+		if owned and (mine or not skip) then
+			local i = #S.folder + 1
+			S.folder[i] = folder
+			S.player[i] = seated[folder.Name]
+			local bot = folder:HasTag("Bot") or (seated[folder.Name] ~= nil and seated[folder.Name]:HasTag("Bot"))
+			S.P[i] = {
+				name = bot and folder.BotName.Value or folder.Name,
+				cash = folder.Money.Value,
+				pos = folder.BoardPosition.Value % 40,
+				jailed = folder.Jailed.Value,
+				perk = santa and santa.Value and folder:GetAttribute("SantaModifier") or nil,
+				-- the game's own bots judge trades by a formula the brain knows exactly
+				mind = bot and "Classic" or "Human",
+			}
+			if mine then
+				S.me = i
+			end
+			for _, deed in ipairs(owned:GetChildren()) do
+				local ref = deed.ReferenceNumber.Value
+				S.O[ref] = i
+				S.H[ref] = deed.HouseCount.Value
+				S.M[ref] = deed.Mortgaged.Value or nil
+				S.deed[ref] = deed
+			end
+		end
+	end
+	S.reverse = GameInfo.ReverseBoardDuration.Value > 0
+	S.utilityBoost = GameInfo.UtilityUpgradeDuration.Value > 0
+	S.auctions = GameInfo.Modifiers.Auctions.Value
+	-- long searches hand the frame back so the game does not stutter
+	local slice = os.clock()
+	S.breathe = function()
+		if os.clock() - slice > 0.004 then
+			task.wait()
+			slice = os.clock()
+		end
+	end
+	return S
+end
+
+local function guarded(tag, fn, ...)
+	local r = table.pack(pcall(fn, ...))
+	if not r[1] then
+		logLine("[ERR]", tag, tostring(r[2]))
+		return nil
+	end
+	return table.unpack(r, 2, r.n)
+end
+
+-- ============================ jail and dice ============================
+local function promptOpen(name)
+	local prompt = MainControl:FindFirstChild(name)
+	return prompt and prompt.Use.Active and prompt.Position.X.Scale < 1 and prompt or nil
+end
+
+local function handleJail()
+	if not (CFG.AutoJail and myInfo().Jailed.Value) then
+		return
+	end
+	-- the free card first: it costs nothing
+	for _, way in ipairs({ { "JailFreePrompt", "DisplayJailFreePromptEvent", 0 }, { "BailOutPrompt", "DisplayBailOutPromptEvent", Brain.Params.JAIL_FINE } }) do
+		local prompt = promptOpen(way[1])
+		if prompt and myInfo().Jailed.Value then
+			local go, why = Brain.leaveJail(snapshot(), way[3])
+			decided("JAIL", (go and "leave: " or "stay: ") .. why)
+			if go then
+				pause()
+				if not press(prompt.Use, "MouseButton1Click") then
+					send(way[2])
+				end
+				waitFor(3, function()
+					return not myInfo().Jailed.Value
+				end)
+			end
+		end
+	end
+end
+
+local function handleRoll()
+	local roll, double = MainControl.Roll, MainControl.DoubleRoll
+	task.wait(0.3) -- the jail prompts and 2x button arrive just after the roll button
+	handleJail()
+	pause()
+	if not (roll.Visible and myTurn() and CFG.Enabled) then
+		return
+	end
+	local twice = false
+	if double.Visible and CFG.AutoCards then
+		local why
+		twice, why = Brain.doubleRoll(snapshot())
+		decided("ROLL", (twice and "use 2x: " or "keep 2x: ") .. why)
+	end
+	local holder = twice and double or roll
+	stats.status = "rolling"
+	if not press(holder.RollButton, "MouseButton1Click") then
+		send("RollDiceEvent", twice)
+		roll.Visible, double.Visible = false, false
+	end
+	waitFor(2, function()
+		return not roll.Visible
+	end)
+end
+
+-- ============================ buying ============================
+local function promptedTile(prompt)
+	local cards = ReplicatedStorage.Cards.Property
+	for ref = 0, 39 do
+		local t = Reference[ref]
+		local card = t and t.NameId and cards:FindFirstChild(t.NameId)
+		if card and card.Image == prompt.PropertyCard.Image then
+			return ref
+		end
+	end
+	return myInfo().BoardPosition.Value % 40
+end
+
+local function handlePurchase(prompt)
+	local ref = promptedTile(prompt)
+	local t = Reference[ref]
+	if not (t and t.Price) then
+		return
+	end
+	local buy, why = Brain.purchase(snapshot(), ref, t.Price)
+	decided("BUY", (buy and "yes, " or "no, ") .. why)
+	stats.status = (buy and "buying " or "passing on ") .. t.Name
+	pause()
+	press(buy and prompt.Yes or prompt.No, "MouseButton1Click")
+	if waitFor(3, function()
+		return prompt.Position.Y.Scale > 1
+	end) then
+		stats.bought = stats.bought + (buy and 1 or 0)
+	else
+		logLine("[ERR] the purchase prompt did not react to the button press")
+		task.wait(2)
+	end
+end
+
+-- ============================ auctions ============================
+local auctionSeen = nil
+
+if linked then
+	table.insert(connections, Remotes.AuctionUISetupEvent.OnClientEvent:Connect(function(info)
+		auctionSeen = info
+		if not (info and CFG.Enabled and CFG.AutoAuction and info.CurrentBidder == LocalPlayer) then
+			return
+		end
+		guarded("auction", function()
+			local S = snapshot()
+			local raise, why = Brain.auction(S, S.board.byName[info.Property], info.Bid)
+			decided("AUCTION", why)
+			pause()
+			if running and auctionSeen == info then
+				send("AuctionResponseEvent", raise or 0)
+			end
+		end)
+	end))
+end
+
+-- ============================ trades ============================
+-- cards and items count at the flat values the game's bots use
+local function readSide(S, side)
+	local refs, extra = {}, 0
+	for i = 2, #side do
+		local name = side[i][1]
+		if name == "JailFreeCard" then
+			extra = extra + 50
+		elseif name == "DoubleRollCard" then
+			extra = extra + 100
+		elseif string.sub(name, 1, 5) == "Item_" then
+			extra = extra + 150
+		else
+			local ref = S.board.byName[name]
+			if not ref then
+				return nil
+			end
+			table.insert(refs, ref)
+		end
+	end
+	return refs, extra, tonumber(side[1]) or 0
+end
+
+local offerId = 0
+
+if linked then
+	table.insert(connections, Remotes.TradeExpiredEvent.OnClientEvent:Connect(function()
+		offerId = offerId + 1
+	end))
+	table.insert(connections, Remotes.DetermineTradeEvent.OnClientEvent:Connect(function(sender, offered, wanted)
+		offerId = offerId + 1
+		local id = offerId
+		if not (CFG.Enabled and CFG.AcceptTrades) then
+			return
+		end
+		guarded("trade reply", function()
+			local S = snapshot()
+			local from
+			for i, folder in ipairs(S.folder) do
+				if folder.Name == sender.Name then
+					from = i
+				end
+			end
+			local give, giveExtra, giveCash = readSide(S, offered)
+			local take, takeExtra, takeCash = readSide(S, wanted)
+			local yes, why = false, "offer lists something I do not recognise"
+			if from and give and take then
+				yes, why = Brain.judgeTrade(S, {
+					from = from, to = S.me, give = give, take = take,
+					cash = giveCash - takeCash, giveExtra = giveExtra, takeExtra = takeExtra,
+				})
+			end
+			decided("TRADE", (yes and "accept: " or "decline: ") .. why)
+			pause()
+			if not running or offerId ~= id then
+				return
+			end
+			local frame = PlayerGui.TradeProposalUI.MainFrame
+			if not press(yes and frame.AcceptButton or frame.DeclineButton, "MouseButton1Click") then
+				if yes then
+					send("FinalizeTradeEvent", sender, 1, wanted, offered)
+				else
+					send("FinalizeTradeEvent", sender, 0, nil, nil)
+				end
+			end
+			stats.traded = stats.traded + (yes and 1 or 0)
+		end)
+	end))
+end
+
+local lastOffer, asks = nil, {}
+
+local function sendTrade()
+	local turn = GameInfo.TurnNumber.Value
+	if lastOffer and turn < lastOffer - 5 then
+		lastOffer, asks = nil, {} -- a new match started
+	end
+	if lastOffer and turn < lastOffer + CFG.TradeGap then
+		return
+	end
+	local S = snapshot()
+	local trade, why = Brain.propose(S, function(j, ref)
+		if not S.player[j] then
+			return true
+		end
+		return ref ~= nil and asks[ref] ~= nil and turn < asks[ref] + CFG.RetryGap
+	end)
+	if not trade then
+		lastOffer = turn - CFG.TradeGap + 2 -- look again soon, not every turn
+		return
+	end
+	lastOffer = turn
+	local mine, theirs = { math.max(trade.cash, 0) }, { math.max(-trade.cash, 0) }
+	for _, ref in ipairs(trade.give) do
+		table.insert(mine, { S.deed[ref].Name, S.M[ref] == true })
+	end
+	for _, ref in ipairs(trade.take) do
+		asks[ref] = turn
+		table.insert(theirs, { S.deed[ref].Name, S.M[ref] == true })
+	end
+	decided("TRADE", why)
+	stats.offered = stats.offered + 1
+	stats.status = "waiting for a trade answer"
+	local before = myInfo().Money.Value
+	send("ProposeTradeEvent", S.player[trade.to], mine, theirs)
+	local watch = S.deed[trade.take[1] or trade.give[1]]
+	local home = watch.Parent
+	local human = S.P[trade.to].mind == "Human"
+	local done = waitFor(human and 15 or 5, function()
+		return watch.Parent ~= home or not myTurn()
+	end)
+	if done and myTurn() then
+		stats.traded = stats.traded + 1
+		logLine("[TRADE] done, cash", before, "->", myInfo().Money.Value)
+	else
+		logLine("[TRADE] no deal")
+	end
+end
+
+-- ============================ houses and mortgages ============================
+-- One request at a time, each confirmed by the server's own value before the next.
+local function transact(event, value, ...)
+	local before = value.Value
+	send(event, ...)
+	return waitFor(2.5, function()
+		return value.Value ~= before
+	end)
+end
+
+-- houses go on (or come off) evenly
+local function moveHouses(S, counts, buy)
+	local left = 0
+	for _, n in pairs(counts) do
+		left = left + n
+	end
+	while left > 0 and running and myTurn() do
+		local pick
+		for ref, n in pairs(counts) do
+			if n > 0 then
+				local h = S.deed[ref].HouseCount.Value
+				local best = pick and S.deed[pick].HouseCount.Value
+				if not pick or (buy and h < best) or (not buy and h > best) then
+					pick = ref
+				end
+			end
+		end
+		if not transact("HouseTransactionEvent", S.deed[pick].HouseCount, S.deed[pick], buy and 1 or 0) then
+			logLine("[ERR] the server refused a house", buy and "purchase" or "sale", "on", Reference[pick].Name)
+			return false
+		end
+		if buy then
+			stats.built = stats.built + 1
+		end
+		counts[pick] = counts[pick] - 1
+		left = left - 1
+		task.wait(0.12)
+	end
+	return left == 0
+end
+
+local function payDebt()
+	if myInfo().Money.Value >= 0 then
+		return true
+	end
+	stats.status = "raising cash"
+	local S = snapshot()
+	local plan, why = Brain.debt(S)
+	decided("DEBT", why)
+	moveHouses(S, plan.sales, false)
+	for _, ref in ipairs(plan.mortgages) do
+		if not transact("MortgageTransactionEvent", S.deed[ref].Mortgaged, S.deed[ref]) then
+			logLine("[ERR] the server refused to mortgage", Reference[ref].Name)
+		end
+		task.wait(0.12)
+	end
+	return myInfo().Money.Value >= 0
+end
+
+local function manage()
+	stats.status = "managing"
+	if CFG.AutoMortgage then
+		guarded("debt", payDebt)
+	end
+	if CFG.SendTrades and myInfo().Money.Value >= 0 then
+		guarded("trade", sendTrade)
+	end
+	if not myTurn() or myInfo().Money.Value < 0 then
+		return
+	end
+	if CFG.AutoMortgage then
+		guarded("unmortgage", function()
+			local S = snapshot()
+			local refs, why = Brain.unmortgage(S)
+			if refs then
+				S = snapshot()
+				decided("MORTGAGE", why)
+				for _, ref in ipairs(refs) do
+					if not transact("MortgageTransactionEvent", S.deed[ref].Mortgaged, S.deed[ref]) then
+						logLine("[ERR] the server refused to lift the mortgage on", Reference[ref].Name)
+					end
+					task.wait(0.12)
+				end
+			end
+		end)
+	end
+	if CFG.AutoBuild then
+		guarded("build", function()
+			local S = snapshot()
+			local cart, why = Brain.build(S)
+			if cart then
+				stats.status = "building"
+				decided("BUILD", why)
+				moveHouses(S, cart, true)
+			end
+		end)
+	end
+	if CFG.AutoMortgage then
+		guarded("debt", payDebt)
+	end
+end
+
+local function endTurn()
+	if not (CFG.AutoEnd and myTurn() and MainControl.Open.Value) then
+		return
+	end
+	if myInfo().Money.Value < 0 then
+		if CFG.AutoMortgage and guarded("debt", payDebt) then
+			return
+		end
+		for _, deed in ipairs(myInfo().OwnedProperties:GetChildren()) do
+			if deed.HouseCount.Value > 0 or not deed.Mortgaged.Value then
+				stats.status = "in debt - not ending the turn, take over"
+				logLine("[DEBT] still short with things left to sell, so I will not end the turn")
+				task.wait(3)
+				return
+			end
+		end
+		logLine("[DEBT] nothing left to sell")
+	end
+	pause()
+	if not (myTurn() and MainControl.Open.Value and CFG.Enabled) then
+		return
+	end
+	stats.status = "ending turn"
+	-- the button asks for confirmation when in debt, so send the event itself then
+	if myInfo().Money.Value < 0 or not press(MainControl.Hotbar.EndTurn, "MouseButton1Click") then
+		send("EndTurnEvent")
+		MainControl.CloseEvent:Fire()
+	end
+	waitFor(3, function()
+		return not MainControl.Open.Value or not myTurn()
+	end)
+end
+
+-- ============================ special cards and perks ============================
+local function on(name, tag, fn)
+	local remote = linked and Remotes:FindFirstChild(name)
+	if remote then
+		table.insert(connections, remote.OnClientEvent:Connect(function(...)
+			if CFG.Enabled and CFG.AutoCards then
+				guarded(tag, fn, ...)
+			end
+		end))
+	end
+end
+
+on("ExpressPassEvent", "express pass", function(owners)
+	if not owners then
+		return
+	end
+	local ref, why = Brain.expressPass(snapshot())
+	decided("CARD", why)
+	task.wait(0.6)
+	pause()
+	local frame = PlayerGui.ExpressPassUI.MainFrame
+	for _, card in ipairs(frame.CardsFrame:GetChildren()) do
+		if card:GetAttribute("ReferenceNumber") == ref and card:FindFirstChild("CardFrame") then
+			if press(card.CardFrame.CardButton, "Activated") then
+				task.wait(0.2)
+				if press(frame.ConfirmButton, "Activated") then
+					return
+				end
+			end
+		end
+	end
+	send("ExpressPassEvent", ref)
+end)
+
+on("DoubleOrNothingEvent", "coin flip", function(kind, id, rent, double)
+	if kind ~= "Ask" then
+		return
+	end
+	-- an even bet, so it is only worth taking when paying normally would ruin me
+	local cash = myInfo().Money.Value
+	local worth = cash
+	for _, deed in ipairs(myInfo().OwnedProperties:GetChildren()) do
+		local t = Reference[deed.ReferenceNumber.Value]
+		worth = worth + (deed.Mortgaged.Value and 0 or t.Mortgage) + deed.HouseCount.Value * (t.HouseCost or 0) / 2
+	end
+	local flip = (tonumber(rent) or 0) > worth
+	decided("CARD", string.format("%s: rent $%s, double $%s, I could raise $%d", flip and "flip the coin" or "pay normally", tostring(rent), tostring(double), worth))
+	pause()
+	send("DoubleOrNothingEvent", id, flip)
+end)
+
+on("FortuneRollEvent", "fortune roll", function(id, doubled)
+	if not id then
+		return
+	end
+	local total, why = Brain.chooseRoll(snapshot(), doubled == true)
+	decided("CARD", why)
+	task.wait(0.5)
+	pause()
+	send("FortuneRollEvent", id, total)
+end)
+
+on("SantaChoiceEvent", "santa perk", function(info)
+	if type(info) ~= "table" or info.Phase ~= "Open" or not SantaMods then
+		return
+	end
+	-- the game ranks perks inside each rarity; a perk already held stays unless beaten
+	local tier = { Common = 3, Rare = 2, Legendary = 1 }
+	local function rank(perk)
+		local m = SantaMods.ById[perk]
+		return m and tier[m.Rarity] * 10 + m.BotRank or 99
+	end
+	local best, choice = info.Current and rank(info.Current) or 100, "Keep"
+	for i, perk in ipairs(info.Options) do
+		if rank(perk) < best then
+			best, choice = rank(perk), i
+		end
+	end
+	decided("CARD", "Santa perk: " .. (choice == "Keep" and "keep " .. tostring(info.Current) or tostring(info.Options[choice])))
+	pause()
+	send("SantaPickEvent", choice)
+end)
+
+local draftRound = nil
+on("DraftUISetupEvent", "draft", function(info)
+	if not info then
+		draftRound = nil
+		return
+	end
+	if info.Closing or info.CurrentPlayer ~= LocalPlayer or draftRound == info.Round then
+		return
+	end
+	draftRound = info.Round
+	task.wait(1)
+	local picks, why = Brain.draft(snapshot(), info.Properties, info.MaxSelections, info.Money)
+	decided("DRAFT", why)
+	pause()
+	send("DraftResponseEvent", "Submit", picks)
+end)
+
+-- ============================ main loop ============================
+local managedTurn = nil
+
+task.spawn(function()
+	while running do
+		task.wait(0.15)
+		if not linked then
+			task.wait(1)
+		elseif not CFG.Enabled then
+			stats.status = "off"
+		elseif not gameOn() then
+			stats.status = "waiting for a match"
+		else
+			guarded("loop", function()
+				local prompt = MainControl.PurchasePrompt
+				if CFG.AutoBuy and prompt.Position.Y.Scale < 0.9 then
+					handlePurchase(prompt)
+				elseif not myTurn() then
+					stats.status = "waiting for my turn"
+					managedTurn = nil
+				elseif auctionSeen then
+					stats.status = "auction"
+				elseif MainControl.Roll.Visible then
+					managedTurn = nil
+					if CFG.AutoRoll then
+						handleRoll()
+					else
+						stats.status = "your roll"
+					end
+				elseif MainControl.Open.Value then
+					local turn = GameInfo.TurnNumber.Value
+					if managedTurn ~= turn then
+						managedTurn = turn
+						manage()
+					end
+					endTurn()
+				end
+			end)
+		end
+	end
+end)
+
+-- live read of who is winning, for the menu
+task.spawn(function()
+	while running do
+		task.wait(2)
+		if gameOn() then
+			local ok, S, shares = pcall(function()
+				local S = snapshot()
+				return S, Brain.shares(S)
+			end)
+			if ok then
+				local rows = {}
+				for i, share in pairs(shares) do
+					table.insert(rows, { share = share, text = string.format("%s%s  %.0f%%  ·  $%d", i == S.me and "> " or "", S.P[i].name, share * 100, S.P[i].cash) })
+				end
+				table.sort(rows, function(a, b)
+					return a.share > b.share
+				end)
+				stats.shares = rows
+			end
+		else
+			stats.shares = {}
+		end
+	end
+end)
+
+logLine("[SET] Monopoly Hub", BUILD, "linked=" .. tostring(linked), "buttons=" .. ((typeof(firesignal) == "function" and "firesignal") or (typeof(getconnections) == "function" and "getconnections") or "none, using remotes"))
+
+-- ============================ GUI (eulen style) ============================
+local T = {
+	bg = Color3.fromRGB(14, 14, 17),
+	bar = Color3.fromRGB(11, 11, 14),
+	side = Color3.fromRGB(16, 16, 20),
+	surf = Color3.fromRGB(22, 23, 28),
+	surf2 = Color3.fromRGB(28, 29, 35),
+	line = Color3.fromRGB(33, 35, 42),
+	text = Color3.fromRGB(232, 234, 239),
+	sub = Color3.fromRGB(140, 146, 158),
+	dim = Color3.fromRGB(92, 98, 110),
+	accent = Color3.fromRGB(59, 130, 246),
+	track = Color3.fromRGB(35, 37, 44),
+}
+if CFG.Theme == "turquoise" then
+	T.accent = Color3.fromRGB(43, 224, 196)
+end
+
+local function corner(o, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 6)
+	c.Parent = o
+	return c
+end
+local function stroke(o, col, th)
+	local s = Instance.new("UIStroke")
+	s.Color = col
+	s.Thickness = th or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = o
+	return s
+end
+local function padAll(o, l, t, r, b)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, l)
+	p.PaddingTop = UDim.new(0, t or l)
+	p.PaddingRight = UDim.new(0, r or l)
+	p.PaddingBottom = UDim.new(0, b or t or l)
+	p.Parent = o
+	return p
+end
+
+local function buildMenu()
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "MonopolyHub_" .. tostring(math.random(1000, 9999))
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 9999
+	gui.IgnoreGuiInset = true
+	pcall(function()
+		gui.Parent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+	end)
+	if not gui.Parent then
+		gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	end
+
+	local win = Instance.new("Frame")
+	win.Size = UDim2.fromOffset(560, 420)
+	win.Position = UDim2.fromScale(0.5, 0.5)
+	win.AnchorPoint = Vector2.new(0.5, 0.5)
+	win.BackgroundColor3 = T.bg
+	win.BorderSizePixel = 0
+	win.Parent = gui
+	corner(win, 8)
+	stroke(win, T.accent, 1)
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(1, 0, 0, 38)
+	bar.BackgroundColor3 = T.bar
+	bar.BorderSizePixel = 0
+	bar.Parent = win
+	corner(bar, 8)
+	local barFlat = Instance.new("Frame")
+	barFlat.Size = UDim2.new(1, 0, 0, 10)
+	barFlat.Position = UDim2.new(0, 0, 1, -10)
+	barFlat.BackgroundColor3 = T.bar
+	barFlat.BorderSizePixel = 0
+	barFlat.Parent = bar
+
+	local logo = Instance.new("Frame")
+	logo.Size = UDim2.fromOffset(22, 22)
+	logo.Position = UDim2.fromOffset(12, 8)
+	logo.BackgroundColor3 = T.accent
+	logo.BorderSizePixel = 0
+	logo.Parent = bar
+	corner(logo, 6)
+	local li1 = Instance.new("Frame")
+	li1.Size = UDim2.fromOffset(8, 8)
+	li1.Position = UDim2.fromOffset(4, 4)
+	li1.BackgroundColor3 = T.bar
+	li1.BorderSizePixel = 0
+	li1.Parent = logo
+	corner(li1, 2)
+	local li2 = Instance.new("Frame")
+	li2.Size = UDim2.fromOffset(5, 5)
+	li2.Position = UDim2.fromOffset(12, 12)
+	li2.BackgroundColor3 = T.bar
+	li2.BorderSizePixel = 0
+	li2.Parent = logo
+	corner(li2, 2)
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Position = UDim2.fromOffset(44, 5)
+	titleLbl.Size = UDim2.fromOffset(360, 16)
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13
+	titleLbl.TextColor3 = T.text
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Text = "Monopoly Hub"
+	titleLbl.Parent = bar
+	local subLbl = Instance.new("TextLabel")
+	subLbl.BackgroundTransparency = 1
+	subLbl.Position = UDim2.fromOffset(44, 20)
+	subLbl.Size = UDim2.fromOffset(380, 13)
+	subLbl.Font = Enum.Font.Gotham
+	subLbl.TextSize = 11
+	subLbl.TextColor3 = T.sub
+	subLbl.TextXAlignment = Enum.TextXAlignment.Left
+	subLbl.Text = "AI autoplayer  ·  by 1xjo  ·  " .. BUILD
+	subLbl.Parent = bar
+
+	local function barBtn(x, glyph)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(26, 26)
+		b.Position = UDim2.new(1, x, 0, 6)
+		b.BackgroundColor3 = T.surf2
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 14
+		b.TextColor3 = T.sub
+		b.Text = glyph
+		b.Parent = bar
+		corner(b, 6)
+		return b
+	end
+	local closeBtn = barBtn(-32, "X")
+	local minBtn = barBtn(-62, "-")
+
+	local body = Instance.new("Frame")
+	body.Size = UDim2.new(1, 0, 1, -38)
+	body.Position = UDim2.fromOffset(0, 38)
+	body.BackgroundTransparency = 1
+	body.Parent = win
+
+	local side = Instance.new("Frame")
+	side.Size = UDim2.new(0, 120, 1, 0)
+	side.BackgroundColor3 = T.side
+	side.BorderSizePixel = 0
+	side.Parent = body
+	local sideCap = Instance.new("TextLabel")
+	sideCap.BackgroundTransparency = 1
+	sideCap.Position = UDim2.fromOffset(16, 12)
+	sideCap.Size = UDim2.fromOffset(90, 12)
+	sideCap.Font = Enum.Font.GothamBold
+	sideCap.TextSize = 10
+	sideCap.TextColor3 = T.dim
+	sideCap.TextXAlignment = Enum.TextXAlignment.Left
+	sideCap.Text = "MENU"
+	sideCap.Parent = side
+	local tabHolder = Instance.new("Frame")
+	tabHolder.Position = UDim2.fromOffset(8, 32)
+	tabHolder.Size = UDim2.new(1, -16, 1, -40)
+	tabHolder.BackgroundTransparency = 1
+	tabHolder.Parent = side
+	local tabLay = Instance.new("UIListLayout")
+	tabLay.Padding = UDim.new(0, 4)
+	tabLay.Parent = tabHolder
+
+	local content = Instance.new("Frame")
+	content.Position = UDim2.fromOffset(120, 0)
+	content.Size = UDim2.new(1, -120, 1, 0)
+	content.BackgroundColor3 = T.bg
+	content.BorderSizePixel = 0
+	content.Parent = body
+
+	local footer = Instance.new("Frame")
+	footer.Size = UDim2.new(1, 0, 0, 26)
+	footer.Position = UDim2.new(0, 0, 1, -26)
+	footer.BackgroundColor3 = T.bar
+	footer.BorderSizePixel = 0
+	footer.Parent = content
+	local fdot = Instance.new("Frame")
+	fdot.Size = UDim2.fromOffset(7, 7)
+	fdot.Position = UDim2.fromOffset(12, 10)
+	fdot.BackgroundColor3 = T.accent
+	fdot.BorderSizePixel = 0
+	fdot.Parent = footer
+	corner(fdot, 4)
+	local statusLbl = Instance.new("TextLabel")
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Position = UDim2.fromOffset(26, 0)
+	statusLbl.Size = UDim2.new(1, -36, 1, 0)
+	statusLbl.Font = Enum.Font.Gotham
+	statusLbl.TextSize = 11
+	statusLbl.TextColor3 = T.sub
+	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	statusLbl.Text = "idle"
+	statusLbl.Parent = footer
+
+	local pageArea = Instance.new("Frame")
+	pageArea.Size = UDim2.new(1, 0, 1, -26)
+	pageArea.BackgroundTransparency = 1
+	pageArea.Parent = content
+
+	local ord = {}
+	local function nextOrd(colv)
+		ord[colv] = (ord[colv] or 0) + 1
+		return ord[colv]
+	end
+	local function addHeader(colv, txt, first)
+		local h = Instance.new("TextLabel")
+		h.Size = UDim2.new(1, 0, 0, first and 16 or 26)
+		h.LayoutOrder = nextOrd(colv)
+		h.BackgroundTransparency = 1
+		h.Font = Enum.Font.GothamBold
+		h.TextSize = 10
+		h.TextColor3 = T.sub
+		h.TextXAlignment = Enum.TextXAlignment.Left
+		h.TextYAlignment = Enum.TextYAlignment.Bottom
+		h.Text = string.upper(txt)
+		h.Parent = colv
+	end
+	local function addCheck(colv, key, label, onChange)
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, 0, 0, 28)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.AutoButtonColor = false
+		row.Text = ""
+		row.Parent = colv
+		local box = Instance.new("Frame")
+		box.Size = UDim2.fromOffset(17, 17)
+		box.Position = UDim2.fromOffset(0, 6)
+		box.BackgroundColor3 = CFG[key] and T.accent or T.surf
+		box.BorderSizePixel = 0
+		box.Parent = row
+		corner(box, 4)
+		local bst = stroke(box, CFG[key] and T.accent or T.line, 1)
+		local tick = Instance.new("TextLabel")
+		tick.BackgroundTransparency = 1
+		tick.Size = UDim2.fromScale(1, 1)
+		tick.Font = Enum.Font.GothamBold
+		tick.TextSize = 12
+		tick.TextColor3 = Color3.fromRGB(255, 255, 255)
+		tick.Text = "✓"
+		tick.Visible = CFG[key] == true
+		tick.Parent = box
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Position = UDim2.fromOffset(27, 0)
+		lbl.Size = UDim2.new(1, -27, 1, 0)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = CFG[key] and T.text or T.sub
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
+		local function render()
+			box.BackgroundColor3 = CFG[key] and T.accent or T.surf
+			bst.Color = CFG[key] and T.accent or T.line
+			tick.Visible = CFG[key] == true
+			lbl.TextColor3 = CFG[key] and T.text or T.sub
+		end
+		row.Activated:Connect(function()
+			CFG[key] = not CFG[key]
+			logLine("[SET]", key, "=", tostring(CFG[key]))
+			render()
+			if onChange then
+				pcall(onChange, CFG[key])
+			end
+			saveConfig()
+		end)
+		return render
+	end
+	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange, fmtFn, editable, parseFn)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 46)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.Parent = colv
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Size = UDim2.new(1, editable and -92 or -76, 0, 18)
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
+		lbl.Position = UDim2.fromOffset(0, 2)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = T.text
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
+		local val
+		if editable then
+			-- typable value box, kept in sync with the slider
+			val = Instance.new("TextBox")
+			val.Size = UDim2.fromOffset(86, 20)
+			val.Position = UDim2.new(1, -86, 0, 1)
+			val.BackgroundColor3 = T.surf
+			val.BorderSizePixel = 0
+			val.ClearTextOnFocus = false
+			val.TextEditable = true
+			val.Font = Enum.Font.GothamBold
+			val.TextSize = 12
+			val.TextColor3 = T.accent
+			val.TextXAlignment = Enum.TextXAlignment.Right
+			val.Parent = row
+			corner(val, 4)
+			stroke(val, T.line, 1)
+			local vpad = Instance.new("UIPadding")
+			vpad.PaddingRight = UDim.new(0, 6)
+			vpad.PaddingLeft = UDim.new(0, 6)
+			vpad.Parent = val
+		else
+			val = Instance.new("TextLabel")
+			val.Size = UDim2.fromOffset(72, 18)
+			val.Position = UDim2.new(1, -72, 0, 2)
+			val.BackgroundTransparency = 1
+			val.Font = Enum.Font.GothamBold
+			val.TextSize = 12
+			val.TextColor3 = T.accent
+			val.TextXAlignment = Enum.TextXAlignment.Right
+			val.Parent = row
+		end
+		local track = Instance.new("Frame")
+		track.Size = UDim2.new(1, 0, 0, 6)
+		track.Position = UDim2.fromOffset(0, 28)
+		track.BackgroundColor3 = T.track
+		track.BorderSizePixel = 0
+		track.Parent = row
+		corner(track, 3)
+		local fill = Instance.new("Frame")
+		fill.BackgroundColor3 = T.accent
+		fill.BorderSizePixel = 0
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.Parent = track
+		corner(fill, 3)
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(12, 12)
+		knob.AnchorPoint = Vector2.new(0.5, 0.5)
+		knob.Position = UDim2.new(0, 0, 0.5, 0)
+		knob.BackgroundColor3 = Color3.fromRGB(245, 248, 252)
+		knob.BorderSizePixel = 0
+		knob.Parent = track
+		corner(knob, 6)
+		local function fmt(v)
+			if fmtFn then
+				return fmtFn(v)
+			end
+			if step < 1 then
+				return string.format("%.2f%s", v, suffix or "")
+			end
+			return string.format("%d%s", math.floor(v + 0.5), suffix or "")
+		end
+		local function apply(v)
+			v = math.clamp(v, lo, hi)
+			v = lo + math.floor((v - lo) / step + 0.5) * step
+			v = math.clamp(v, lo, hi)
+			CFG[key] = v
+			local a = (hi > lo) and (v - lo) / (hi - lo) or 0
+			fill.Size = UDim2.new(a, 0, 1, 0)
+			knob.Position = UDim2.new(a, 0, 0.5, 0)
+			val.Text = fmt(v)
+		end
+		apply(CFG[key] or lo)
+		local dragging = false
+		local function fromX(px)
+			local a = math.clamp((px - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+			apply(lo + a * (hi - lo))
+		end
+		track.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				fromX(i.Position.X)
+			end
+		end)
+		table.insert(connections, UserInputService.InputChanged:Connect(function(i)
+			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				fromX(i.Position.X)
+			end
+		end))
+		table.insert(connections, UserInputService.InputEnded:Connect(function(i)
+			if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) and dragging then
+				dragging = false
+				logLine("[SET]", key, "=", tostring(CFG[key]), "(" .. val.Text .. ")")
+				if onChange then
+					pcall(onChange, CFG[key])
+				end
+				saveConfig()
+			end
+		end))
+		if editable then
+			val.FocusLost:Connect(function()
+				-- pull the first number out of whatever was typed (strips " P", commas, etc.)
+				local num
+				if parseFn then
+					num = parseFn(val.Text)
+				else
+					num = tonumber((string.gsub(val.Text, "[^%d%.]", "")))
+				end
+				if num then
+					apply(num)
+					logLine("[SET]", key, "=", tostring(CFG[key]), "(typed " .. tostring(num) .. ")")
+					if onChange then
+						pcall(onChange, CFG[key])
+					end
+					saveConfig()
+				else
+					apply(CFG[key] or lo) -- bad input, restore
+				end
+			end)
+		end
+	end
+	local function addButton(colv, label, onClick)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, 0, 0, 32)
+		b.LayoutOrder = nextOrd(colv)
+		b.BackgroundColor3 = T.accent
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 13
+		b.TextColor3 = Color3.fromRGB(8, 14, 20)
+		b.Text = label
+		b.Parent = colv
+		corner(b, 6)
+		b.Activated:Connect(function()
+			pcall(onClick)
+		end)
+		return b
+	end
+	local function addText(colv, txt)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, 0, 0, 20)
+		l.LayoutOrder = nextOrd(colv)
+		l.BackgroundTransparency = 1
+		l.Font = Enum.Font.Gotham
+		l.TextSize = 12
+		l.TextColor3 = T.dim
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextTruncate = Enum.TextTruncate.AtEnd
+		l.Text = txt
+		l.Parent = colv
+		return l
+	end
+
+	local pages = {}
+	local function makePage(name)
+		local page = Instance.new("Frame")
+		page.Name = name
+		page.Size = UDim2.fromScale(1, 1)
+		page.BackgroundTransparency = 1
+		page.Visible = false
+		page.Parent = pageArea
+		local function makeCol(xScale, xOff, wAdj)
+			local col = Instance.new("ScrollingFrame")
+			col.Size = UDim2.new(0.5, wAdj, 1, -24)
+			col.Position = UDim2.new(xScale, xOff, 0, 14)
+			col.BackgroundTransparency = 1
+			col.BorderSizePixel = 0
+			col.ScrollBarThickness = 3
+			col.ScrollBarImageColor3 = T.line
+			col.CanvasSize = UDim2.new()
+			col.AutomaticCanvasSize = Enum.AutomaticSize.Y
+			col.Parent = page
+			padAll(col, 16, 0, 14, 10)
+			local lay = Instance.new("UIListLayout")
+			lay.Padding = UDim.new(0, 2)
+			lay.SortOrder = Enum.SortOrder.LayoutOrder
+			lay.Parent = col
+			return col
+		end
+		local L = makeCol(0, 0, -16)
+		local R = makeCol(0.5, 8, -24)
+		local divider = Instance.new("Frame")
+		divider.Size = UDim2.new(0, 1, 1, -36)
+		divider.Position = UDim2.new(0.5, 0, 0, 18)
+		divider.BackgroundColor3 = T.line
+		divider.BorderSizePixel = 0
+		divider.Parent = page
+		pages[name] = page
+		return page, L, R
+	end
+
+	local tabBtns = {}
+	local function selectTab(name)
+		for n, p in pairs(pages) do
+			p.Visible = (n == name)
+		end
+		for n, t in pairs(tabBtns) do
+			local on = (n == name)
+			t.bg.BackgroundTransparency = on and 0 or 1
+			t.barI.Visible = on
+			t.lbl.TextColor3 = on and T.text or T.sub
+		end
+	end
+	local function addTab(name)
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(1, 0, 0, 34)
+		holder.BackgroundTransparency = 1
+		holder.LayoutOrder = #tabBtns + 1
+		holder.Parent = tabHolder
+		local bg = Instance.new("TextButton")
+		bg.Size = UDim2.fromScale(1, 1)
+		bg.BackgroundColor3 = T.surf2
+		bg.BackgroundTransparency = 1
+		bg.AutoButtonColor = false
+		bg.Text = ""
+		bg.Parent = holder
+		corner(bg, 6)
+		local barI = Instance.new("Frame")
+		barI.Size = UDim2.fromOffset(3, 16)
+		barI.Position = UDim2.fromOffset(2, 9)
+		barI.BackgroundColor3 = T.accent
+		barI.BorderSizePixel = 0
+		barI.Visible = false
+		barI.Parent = holder
+		corner(barI, 2)
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Position = UDim2.fromOffset(16, 0)
+		lbl.Size = UDim2.new(1, -20, 1, 0)
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 12
+		lbl.TextColor3 = T.sub
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = name
+		lbl.Parent = holder
+		tabBtns[name] = { bg = bg, barI = barI, lbl = lbl }
+		bg.Activated:Connect(function()
+			selectTab(name)
+		end)
+	end
+
+	local function uiNotify(txt)
+		local n = Instance.new("TextLabel")
+		n.AnchorPoint = Vector2.new(0.5, 0)
+		n.Position = UDim2.new(0.5, 0, 0, 6)
+		n.Size = UDim2.fromOffset(300, 30)
+		n.BackgroundColor3 = T.surf2
+		n.BorderSizePixel = 0
+		n.Font = Enum.Font.GothamMedium
+		n.TextSize = 12
+		n.TextColor3 = T.text
+		n.Text = txt
+		n.Parent = gui
+		corner(n, 6)
+		stroke(n, T.accent, 1)
+		task.spawn(function()
+			task.wait(2.4)
+			n:Destroy()
+		end)
+	end
+
+	addTab("AI")
+	addTab("TABLE")
+	addTab("LOG")
+	addTab("CONFIG")
+
+	local _, aL, aR = makePage("AI")
+	addHeader(aL, "Autoplayer", true)
+	addCheck(aL, "Enabled", "Play for me")
+	addSlider(aL, "Delay", "Think time", 0, 4, 0.1, "s")
+	addHeader(aL, "Turn")
+	addCheck(aL, "AutoRoll", "Roll")
+	addCheck(aL, "AutoBuy", "Buy or pass")
+	addCheck(aL, "AutoAuction", "Bid in auctions")
+	addCheck(aL, "AutoJail", "Leave or stay in jail")
+	addCheck(aL, "AutoEnd", "End turn")
+	addHeader(aR, "Money", true)
+	addCheck(aR, "AutoBuild", "Build houses and hotels")
+	addCheck(aR, "AutoMortgage", "Pay debts, lift mortgages")
+	addHeader(aR, "Trades")
+	addCheck(aR, "SendTrades", "Offer trades")
+	addCheck(aR, "AcceptTrades", "Answer trades")
+	addSlider(aR, "TradeGap", "Turns between", 1, 30, 1, "")
+	addHeader(aR, "Extras")
+	addCheck(aR, "AutoCards", "Cards, draft, Santa perks")
+
+	local _, tL, tR = makePage("TABLE")
+	addHeader(tL, "Who is winning", true)
+	local rowLines = {}
+	for i = 1, 6 do
+		rowLines[i] = addText(tL, "")
+	end
+	addHeader(tR, "This session", true)
+	local boughtLine = addText(tR, "bought: 0")
+	local builtLine = addText(tR, "houses built: 0")
+	local tradeLine = addText(tR, "trades: 0")
+	addHeader(tR, "Last decision")
+	local lastLine = addText(tR, "none yet")
+	lastLine.TextWrapped = true
+	lastLine.Size = UDim2.new(1, 0, 0, 90)
+	lastLine.TextYAlignment = Enum.TextYAlignment.Top
+
+	-- LOG page: full width, buttons on top, monospace scroll box
+	local logPage = Instance.new("Frame")
+	logPage.Name = "LOG"
+	logPage.Size = UDim2.fromScale(1, 1)
+	logPage.BackgroundTransparency = 1
+	logPage.Visible = false
+	logPage.Parent = pageArea
+	pages["LOG"] = logPage
+	local logBar = Instance.new("Frame")
+	logBar.Size = UDim2.new(1, -32, 0, 30)
+	logBar.Position = UDim2.fromOffset(16, 12)
+	logBar.BackgroundTransparency = 1
+	logBar.Parent = logPage
+	local barLay = Instance.new("UIListLayout")
+	barLay.FillDirection = Enum.FillDirection.Horizontal
+	barLay.Padding = UDim.new(0, 8)
+	barLay.Parent = logBar
+	local function logBtn(txt, w, fn)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(w, 28)
+		b.BackgroundColor3 = T.accent
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = Color3.fromRGB(8, 14, 20)
+		b.Text = txt
+		b.Parent = logBar
+		corner(b, 6)
+		b.Activated:Connect(function()
+			pcall(fn, b)
+		end)
+		return b
+	end
+	logBtn("Copy log", 80, function()
+		if typeof(setclipboard) == "function" then
+			setclipboard(table.concat(LOGS.lines, "\n"))
+			uiNotify("log copied — paste it to me")
+		else
+			uiNotify("no setclipboard — use File: ON")
+		end
+	end)
+	logBtn("Clear", 56, function()
+		table.clear(LOGS.lines)
+		LOGS.dirty = true
+	end)
+	logBtn(LOGS.toFile and "File: ON" or "File: OFF", 76, function(b)
+		CFG.LogToFile = not CFG.LogToFile
+		LOGS.toFile = CFG.LogToFile
+		b.Text = LOGS.toFile and "File: ON" or "File: OFF"
+		saveConfig()
+		uiNotify(LOGS.toFile and ("logging to " .. LOG_FILE) or "file logging off")
+	end)
+	local autoScroll = true
+	logBtn("Follow: ON", 84, function(b)
+		autoScroll = not autoScroll
+		b.Text = autoScroll and "Follow: ON" or "Follow: OFF"
+	end)
+	-- second row: category filter + verbose
+	local logBar2 = Instance.new("Frame")
+	logBar2.Size = UDim2.new(1, -32, 0, 30)
+	logBar2.Position = UDim2.fromOffset(16, 46)
+	logBar2.BackgroundTransparency = 1
+	logBar2.Parent = logPage
+	local barLay2 = Instance.new("UIListLayout")
+	barLay2.FillDirection = Enum.FillDirection.Horizontal
+	barLay2.Padding = UDim.new(0, 8)
+	barLay2.Parent = logBar2
+	local function logBtn2(txt, w, fn)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(w, 28)
+		b.BackgroundColor3 = T.surf2
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = T.text
+		b.Text = txt
+		b.Parent = logBar2
+		corner(b, 6)
+		stroke(b, T.line, 1)
+		b.Activated:Connect(function()
+			pcall(fn, b)
+		end)
+		return b
+	end
+	local FILTERS = { "ALL", "BUY", "TRADE", "BUILD", "AUCTION", "JAIL", "DEBT", "CARD", "NET", "SET", "ERR" }
+	local filterIdx = 1
+	logBtn2("Show: ALL", 110, function(b)
+		filterIdx = filterIdx % #FILTERS + 1
+		LOGS.filter = FILTERS[filterIdx]
+		b.Text = "Show: " .. LOGS.filter
+		LOGS.dirty = true
+	end)
+	logBtn2(LOGS.verbose and "Verbose: ON" or "Verbose: OFF", 110, function(b)
+		LOGS.verbose = not LOGS.verbose
+		b.Text = LOGS.verbose and "Verbose: ON" or "Verbose: OFF"
+		logLine("[SET] verbose =", tostring(LOGS.verbose))
+	end)
+	local countLbl = Instance.new("TextLabel")
+	countLbl.Size = UDim2.fromOffset(150, 28)
+	countLbl.BackgroundTransparency = 1
+	countLbl.Font = Enum.Font.Gotham
+	countLbl.TextSize = 11
+	countLbl.TextColor3 = T.dim
+	countLbl.TextXAlignment = Enum.TextXAlignment.Left
+	countLbl.Text = ""
+	countLbl.Parent = logBar2
+
+	local logBox = Instance.new("ScrollingFrame")
+	logBox.Size = UDim2.new(1, -32, 1, -90)
+	logBox.Position = UDim2.fromOffset(16, 82)
+	logBox.BackgroundColor3 = T.bar
+	logBox.BorderSizePixel = 0
+	logBox.ScrollBarThickness = 4
+	logBox.ScrollBarImageColor3 = T.line
+	logBox.CanvasSize = UDim2.new()
+	logBox.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	logBox.Parent = logPage
+	corner(logBox, 6)
+	padAll(logBox, 8, 6, 8, 6)
+	local logText = Instance.new("TextLabel")
+	logText.Size = UDim2.new(1, 0, 0, 0)
+	logText.AutomaticSize = Enum.AutomaticSize.Y
+	logText.BackgroundTransparency = 1
+	logText.Font = Enum.Font.Code
+	logText.TextSize = 11
+	logText.TextColor3 = T.sub
+	logText.TextXAlignment = Enum.TextXAlignment.Left
+	logText.TextYAlignment = Enum.TextYAlignment.Top
+	logText.TextWrapped = true
+	logText.Text = ""
+	logText.Parent = logBox
+	task.spawn(function()
+		while running and gui.Parent do
+			task.wait(0.5)
+			if LOGS.dirty and logPage.Visible then
+				LOGS.dirty = false
+				-- show the newest 60 matching lines (tall labels stop drawing); Copy grabs all 1000
+				local view = {}
+				local tag = "[" .. LOGS.filter .. "]"
+				for i = #LOGS.lines, 1, -1 do
+					local ln = LOGS.lines[i]
+					if LOGS.filter == "ALL" or string.find(ln, tag, 1, true) then
+						table.insert(view, 1, ln)
+						if #view >= 60 then
+							break
+						end
+					end
+				end
+				logText.Text = table.concat(view, "\n")
+				countLbl.Text = #LOGS.lines .. " lines kept"
+				if autoScroll then
+					task.defer(function()
+						logBox.CanvasPosition = Vector2.new(0, math.max(0, logBox.AbsoluteCanvasSize.Y - logBox.AbsoluteSize.Y))
+					end)
+				end
+			end
+		end
+	end)
+
+	local _, cL, cR = makePage("CONFIG")
+	addHeader(cL, "Interface", true)
+	addButton(cL, "Accent: " .. (CFG.Theme == "turquoise" and "Turquoise" or "Blue"), function()
+		CFG.Theme = (CFG.Theme == "turquoise") and "eulen" or "turquoise"
+		saveConfig()
+		uiNotify("accent saved, re-execute to apply")
+	end)
+	addButton(cL, "Save config", function()
+		saveConfig()
+		uiNotify("config saved")
+	end)
+	addButton(cL, "Load config", function()
+		loadConfig()
+		uiNotify("loaded, re-execute to redraw the menu")
+	end)
+	addText(cL, "Insert hides the menu")
+	addHeader(cR, "Game link", true)
+	addText(cR, "remotes: " .. (Remotes and "linked" or "MISSING"))
+	addText(cR, "board: " .. (Reference and "linked" or "MISSING"))
+	addText(cR, "build: " .. BUILD)
+	addButton(cR, "Unload", function()
+		if _G.__MonopolyHub then
+			_G.__MonopolyHub.destroy()
+		end
+	end)
+
+	selectTab("AI")
+
+	-- drag
+	do
+		local dragging, dragStart, startPos = false, nil, nil
+		bar.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				dragStart = i.Position
+				startPos = win.Position
+			end
+		end)
+		table.insert(connections, UserInputService.InputChanged:Connect(function(i)
+			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				local d = i.Position - dragStart
+				win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end))
+		table.insert(connections, UserInputService.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
+			end
+		end))
+	end
+
+	local collapsed = false
+	minBtn.Activated:Connect(function()
+		collapsed = not collapsed
+		body.Visible = not collapsed
+		win.Size = collapsed and UDim2.fromOffset(560, 38) or UDim2.fromOffset(560, 420)
+	end)
+	closeBtn.Activated:Connect(function()
+		win.Visible = false
+		uiNotify("Insert to reopen")
+	end)
+	table.insert(connections, UserInputService.InputBegan:Connect(function(i, gpe)
+		if not gpe and i.KeyCode == CFG.HideKey then
+			win.Visible = not win.Visible
+		end
+	end))
+
+	task.spawn(function()
+		while running and gui.Parent do
+			task.wait(0.3)
+			statusLbl.Text = tostring(stats.status)
+			lastLine.Text = tostring(stats.last)
+			boughtLine.Text = "bought: " .. stats.bought
+			builtLine.Text = "houses built: " .. stats.built
+			tradeLine.Text = string.format("trades: %d done, %d offered", stats.traded, stats.offered)
+			for i = 1, 6 do
+				local row = stats.shares[i]
+				rowLines[i].Text = row and row.text or (i == 1 and "no match running" or "")
+			end
+		end
+	end)
+
+	return gui
+end
+
+local theGui = buildMenu()
+
+-- ============================ teardown ============================
+_G.__MonopolyHub = {
+	destroy = function()
+		running = false
+		for _, c in ipairs(connections) do
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		pcall(function()
+			theGui:Destroy()
+		end)
+		_G.__MonopolyHub = nil
+	end,
+	CFG = CFG,
+}
