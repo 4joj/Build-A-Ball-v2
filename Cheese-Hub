@@ -2661,10 +2661,14 @@ local function buildMenu()
 	for i = 0, 33 do
 		box(grass, i * 21 + (i * 7) % 11 - 6, -6 - (i * 5) % 6, 5, 16, i % 3 == 0 and T.blade or T.grass, nil, { Rotation = (i % 2 == 0 and 14 or -14), ZIndex = 3 })
 	end
-	local statusLabel = label(grass, "", 13, T.hide, STRONG, {
-		Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -32, 1, 0), ZIndex = 5, TextTruncate = Enum.TextTruncate.AtEnd,
+	-- opaque, so the walking cow passes behind the words
+	local statusLabel = label(grass, "", 12, T.text, STRONG, {
+		Position = UDim2.fromOffset(12, 9), Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 0, BackgroundColor3 = T.card, ZIndex = 5,
 	})
-	make("UIStroke", statusLabel, { Color = Color3.fromRGB(48, 92, 34), Thickness = 1.5 })
+	corner(statusLabel, 9)
+	stroke(statusLabel, T.spot, 2)
+	make("UIPadding", statusLabel, { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) })
 	local field = make("Frame", grass, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 4 })
 	local cow, legs, tail = walkingCow(field)
 
