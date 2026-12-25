@@ -1,4 +1,4 @@
--- Cheese Hub  ·  by 1xjo  ·  b0005
+-- Cheese Hub  ·  by 1xjo  ·  b0006
 -- Auto-farm for "Start A Cheese Farm" (place 91005781561061, XMAS build).
 -- Every number about cows, cheese, prices, reach and timing is read from the game's own modules.
 -- What it sends, taken from the client scripts in the dump:
@@ -20,7 +20,7 @@ local RunService = game:GetService("RunService")
 local PathfindingService = game:GetService("PathfindingService")
 
 local LocalPlayer = Players.LocalPlayer
-local BUILD = "b0005"
+local BUILD = "b0006"
 local PLACE = 91005781561061
 local SOURCE = "https://raw.githubusercontent.com/4joj/Build-A-Ball-v2/main/Cheese-Hub"
 
@@ -3446,8 +3446,7 @@ local function buildMenu()
 		TweenService:Create(scale, TweenInfo.new(0.2), { Scale = CFG.MenuScale / 100 }):Play()
 		place(CFG.WinX, CFG.WinY)
 	end)
-	local skinButton
-	skinButton = addButton(L, "Theme: " .. CFG.Skin, T.cream, T.text, function()
+	addButton(L, "Theme: " .. CFG.Skin, T.cream, T.text, function()
 		local at = 0
 		for i, skin in ipairs(SKINS) do
 			if skin[1] == CFG.Skin then
