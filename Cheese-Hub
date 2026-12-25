@@ -1,0 +1,3257 @@
+-- Cheese Hub  ·  by 1xjo  ·  b0001
+-- Auto-farm for "Start A Cheese Farm" (place 91005781561061, XMAS build).
+-- Every number about cows, cheese, prices, reach and timing is read from the game's own modules.
+-- What it sends, taken from the client scripts in the dump:
+--   RangeFn   Throw(wildId)  LetGo()  BuyLasso(id)  EquipLasso(id)  TakeBoost(offerId)
+--   RegisterFn Accept / Haggle / HaggleTap / Decline (customer Id)
+--   ShopFn    BuyFeed(foodId)
+--   FarmFn    Feed(cowId)  EquipBest()  SellCows(ids)  OpenCrate(kind)  Daily()  Gift(i)
+--             QuestClaim(id)  WinterPresent()  LikeClaim()  Rebirth()
+--   Events    StirTap()  PressTap()  LassoTap()  Travel(place)
+--   Prompts   MilkPrompt  TankPrompt  VatPrompt  PressPrompt  PressSwitch  UpgradePrompt
+-- The Store remotes are never touched and any prompt outside that list is refused.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
+
+local LocalPlayer = Players.LocalPlayer
+local BUILD = "b0001"
+local PLACE = 91005781561061
+local SOURCE = "https://raw.githubusercontent.com/4joj/Build-A-Ball-v2/main/Cheese-Hub"
+
+if _G.__CheeseHub then
+	pcall(function()
+		_G.__CheeseHub.destroy()
+	end)
+end
+
+local running = true
+local connections = {}
+local stats = { status = "starting", plan = "", caught = 0, wheels = 0, haggled = 0, walked = 0, bought = 0 }
+
+local function track(connection)
+	table.insert(connections, connection)
+	return connection
+end
+
+-- ============================ log ============================
+local LOG_FILE = "CheeseHub_log.txt"
+local LOGS = { lines = {}, max = 1000, toFile = false }
+
+local function logLine(...)
+	local parts = {}
+	for i = 1, select("#", ...) do
+		parts[i] = tostring((select(i, ...)))
+	end
+	local line = os.date("%H:%M:%S") .. "  " .. table.concat(parts, " ")
+	table.insert(LOGS.lines, line)
+	if #LOGS.lines > LOGS.max then
+		table.remove(LOGS.lines, 1)
+	end
+	if LOGS.toFile and typeof(appendfile) == "function" then
+		pcall(appendfile, LOG_FILE, line .. "\n")
+	end
+end
+
+-- ============================ config ============================
+local CFG = {
+	Enabled = true,
+	-- farm
+	Milk = true, -- hand-milk what the machine can't or doesn't
+	Collect = true, -- tank to bucket
+	Mix = true, -- pour and stir
+	Press = true, -- squeeze the curd
+	ManagePress = true, -- Auto-Press off until the Auto-Mixer is owned, then on
+	Till = true,
+	Haggle = true,
+	CashierSpecials = false, -- let the Cashier answer x3 / x10 customers instead of accepting at once
+	Feed = true,
+	-- calves
+	Catch = true,
+	Guaranteed = true,
+	Train = true,
+	EquipBest = true,
+	MinGain = 5, -- percent better than the cow it would replace
+	CatchFrom = "Common",
+	SellCows = false,
+	KeepRarity = "Epic",
+	KeepHuge = true,
+	KeepMutated = true,
+	KeepList = "",
+	-- shop
+	BuyUpgrades = true,
+	BuyLasso = true,
+	BuyFood = true,
+	MaxPayback = 180, -- minutes
+	Reserve = 0, -- percent of cash never spent
+	Gifts = true,
+	Quests = true,
+	WinterPresent = true,
+	Crates = true,
+	LikeReward = true,
+	Bubble = true,
+	Rebirth = false,
+	-- config
+	AntiIdle = true,
+	Reload = true,
+	LogToFile = false,
+	Theme = "eulen",
+	HideKey = Enum.KeyCode.Insert,
+}
+
+local CONFIG_FILE = "CheeseHub_config.json"
+local function hasFS()
+	return typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
+end
+local function saveConfig()
+	if not hasFS() then
+		return
+	end
+	local out = {}
+	for k, v in pairs(CFG) do
+		out[k] = (typeof(v) == "EnumItem") and v.Name or v
+	end
+	pcall(function()
+		writefile(CONFIG_FILE, HttpService:JSONEncode(out))
+	end)
+end
+local function loadConfig()
+	if not hasFS() then
+		return
+	end
+	pcall(function()
+		if not isfile(CONFIG_FILE) then
+			return
+		end
+		for k, v in pairs(HttpService:JSONDecode(readfile(CONFIG_FILE))) do
+			if k == "HideKey" then
+				if type(v) == "string" and Enum.KeyCode[v] then
+					CFG.HideKey = Enum.KeyCode[v]
+				end
+			elseif CFG[k] ~= nil and type(CFG[k]) == type(v) then
+				CFG[k] = v
+			end
+		end
+	end)
+end
+loadConfig()
+LOGS.toFile = CFG.LogToFile == true
+
+-- ============================ live checks ============================
+-- The dump has no server scripts, so each server-side behaviour starts as "unverified".
+-- It flips to "works" the first time the game answers the way the client code expects, and to
+-- "off" after three misses in a row. Only the feature behind it stops. Its checkbox turns it back on.
+local Proof = {
+	order = {},
+	row = {},
+}
+function Proof.add(key, label, how, feature)
+	Proof.row[key] = { label = label, how = how, feature = feature, state = "unverified", misses = 0 }
+	table.insert(Proof.order, key)
+end
+function Proof.ok(key)
+	return Proof.row[key].state ~= "off"
+end
+function Proof.works(key)
+	local row = Proof.row[key]
+	row.misses = 0
+	if row.state ~= "works" then
+		row.state = "works"
+		logLine("[CHECK]", row.label .. ": works")
+	end
+end
+function Proof.miss(key, why)
+	local row = Proof.row[key]
+	row.misses = row.misses + 1
+	logLine("[MISS]", row.label .. ":", tostring(why), "(" .. row.misses .. "/3)")
+	if row.misses >= 3 and row.state ~= "off" then
+		row.state = "off"
+		row.why = tostring(why)
+		logLine("[OFF]", row.label, "stopped:", row.why, "- check:", row.how)
+	end
+end
+function Proof.kill(key, why)
+	local row = Proof.row[key]
+	if row.state ~= "off" then
+		row.state = "off"
+		row.why = tostring(why)
+		logLine("[OFF]", row.label, "stopped:", row.why, "- check:", row.how)
+	end
+end
+function Proof.reset(feature)
+	for _, key in ipairs(Proof.order) do
+		local row = Proof.row[key]
+		if row.state == "off" and (feature == nil or row.feature == feature) then
+			row.state = "unverified"
+			row.misses = 0
+			row.why = nil
+		end
+	end
+end
+Proof.add("MILK", "Hand milking", "hold E on a full cow: the bucket number should rise", "Milk")
+Proof.add("COLLECT", "Collect tank", "use Collect Milk at the tank: the bucket should fill", "Collect")
+Proof.add("MIX", "Pour and stir", "use Make Cheese at the mixer: the needle bar should open", "Mix")
+Proof.add("PRESS", "Squeeze", "use Squeeze Cheese at the press: the pump bar should open", "Press")
+Proof.add("SWITCH", "Auto-Press switch", "press F at the press: the sign should flip ON / OFF", "ManagePress")
+Proof.add("TILL", "Till answers", "stand by the mixer and tap ACCEPT: the wheel should sell", "Till")
+Proof.add("HAGGLE", "Haggle", "tap HAGGLE, then tap in the green: the customer should pay more", "Haggle")
+Proof.add("CATCH", "Lasso and tug", "throw at a calf with a green outline: the reel bar should open", "Catch")
+Proof.add("LEAD", "Lead home", "walk a caught calf onto your farm: it should join your cows", "Catch")
+Proof.add("TRAIN", "Training post", "stand on the post holding the lasso: Strength should tick up by itself", "Train")
+Proof.add("EQUIP", "Equip best", "tap EQUIP BEST in your bag: the best cows should go out", "EquipBest")
+Proof.add("SELL", "Sell cows", "sell one cow from the bag by hand", "SellCows")
+Proof.add("UPGRADE", "Upgrade signs", "buy an upgrade at its sign: the level should go up", "BuyUpgrades")
+Proof.add("LASSO", "Lasso store", "buy or equip a lasso in the store", "BuyLasso")
+Proof.add("FOOD", "Food store", "buy Hay at the store: it should show on your hotbar", "BuyFood")
+Proof.add("FEED", "Feed cows", "hold food next to a cow and press F: the food count should drop", "Feed")
+Proof.add("TRAVEL", "Travel buttons", "tap HOME: you should land on your farm", "Travel")
+Proof.add("CLAIM", "Free claims", "claim something in GIFTS by hand", "Gifts")
+Proof.add("CRATE", "Open crates", "open a crate from your bag", "Crates")
+Proof.add("REBIRTH", "Rebirth", "check the rebirth panel's price against your cash", "Rebirth")
+
+-- ============================ game modules ============================
+local G = {}
+do
+	local Shared = ReplicatedStorage:WaitForChild("Shared", 20)
+	local Config = ReplicatedStorage:WaitForChild("Config", 20)
+	local missing, reason = {}, nil
+	-- some executors only let a game-level thread require the game's modules
+	local before = typeof(getthreadidentity) == "function" and getthreadidentity() or nil
+	local lowered = before ~= nil and typeof(setthreadidentity) == "function" and pcall(setthreadidentity, 2)
+	local function load(folder, name, slot)
+		local module = folder and folder:FindFirstChild(name)
+		local ok, result
+		if module then
+			ok, result = pcall(require, module)
+		end
+		if ok and type(result) == "table" then
+			G[slot] = result
+		else
+			table.insert(missing, name)
+			reason = reason or (module and tostring(result) or "not in this game")
+		end
+	end
+	for _, name in ipairs({
+		"Net", "FarmMath", "CowMath", "MilkMath", "RangeMath", "StirMath", "HaggleMath", "PurchaseMath",
+		"BagMath", "OfferMath", "GiftMath", "QuestMath", "ShopMath", "LikeMath", "FestivalMath", "CrateMath",
+		"StoreMath", "RebirthMath", "LimitedMath", "TutorialMath", "CountdownMath",
+	}) do
+		load(Shared, name, name)
+	end
+	for _, name in ipairs({
+		"Cows", "Cheese", "Range", "Upgrades", "Customers", "Plot", "Shed", "Feed", "Rebirth", "Shop",
+		"Travel", "Quests", "Gifts", "Crate", "Mutations",
+	}) do
+		load(Config, name, name .. "Cfg")
+	end
+	if lowered then
+		pcall(setthreadidentity, before)
+	end
+	if #missing > 0 then
+		error("[Cheese Hub] couldn't load the game's modules: " .. table.concat(missing, ", ") .. ". First reason: " .. tostring(reason), 0)
+	end
+end
+if game.PlaceId ~= PLACE then
+	logLine("[WARN] place", game.PlaceId, "is not", PLACE, "- modules loaded, so carrying on")
+end
+
+local function now()
+	return workspace:GetServerTimeNow()
+end
+local function jitter()
+	return 0.02 + math.random() * 0.06
+end
+local function short(n)
+	n = tonumber(n) or 0
+	local units = { "", "K", "M", "B", "T", "Qa", "Qi" }
+	local i = 1
+	while math.abs(n) >= 1000 and i < #units do
+		n = n / 1000
+		i = i + 1
+	end
+	return string.format(i == 1 and "%.0f%s" or "%.2f%s", n, units[i])
+end
+
+-- ============================ state ============================
+local S = {
+	farm = nil, -- last State payload
+	shops = nil,
+	income = {}, -- { time, cash gained }
+	since = os.clock(),
+	present = 0.6, -- share of time spent in reach of the till
+	batch = 24, -- seconds one pour-to-press trip takes, measured
+	collectGap = 1.5, -- minutes between tank visits, measured
+	hits = 0,
+	tries = 0,
+	accuracy = 0.85,
+	grade = nil, -- average multiplier of hand-made batches, measured
+	bad = {}, -- wildId -> time it may be tried again
+}
+
+local function onFarm(farm)
+	if type(farm) ~= "table" or type(farm.cash) ~= "number" or type(farm.cows) ~= "table" then
+		return
+	end
+	local before = S.farm
+	S.farm = farm
+	if before and farm.cash > before.cash then
+		table.insert(S.income, { os.clock(), farm.cash - before.cash })
+	end
+end
+function S.perMinute()
+	local clock = os.clock()
+	while S.income[1] and clock - S.income[1][1] > 600 do
+		table.remove(S.income, 1)
+	end
+	local sum = 0
+	for _, row in ipairs(S.income) do
+		sum = sum + row[2]
+	end
+	return sum / (math.max(60, math.min(600, clock - S.since)) / 60)
+end
+
+track(G.Net.event("State").OnClientEvent:Connect(onFarm))
+track(G.Net.event("Shop").OnClientEvent:Connect(function(shops)
+	S.shops = shops
+end))
+do
+	-- the client's own State module already holds the last update, so there's no wait for the next one
+	local scripts = LocalPlayer:FindFirstChild("PlayerScripts")
+	local client = scripts and scripts:FindFirstChild("Client")
+	local module = client and client:FindFirstChild("State")
+	if module then
+		local ok, state = pcall(require, module)
+		if ok and type(state) == "table" then
+			onFarm(state.farm)
+			S.shops = S.shops or state.shops
+		end
+	end
+	local ui = client and client:FindFirstChild("Ui")
+	if ui then
+		local ok, module_ = pcall(require, ui)
+		S.ui = ok and type(module_) == "table" and module_ or nil
+	end
+end
+
+local function myPlot()
+	local plots = workspace:FindFirstChild("Plots")
+	if S.plot and S.plot.Parent == plots and S.plot:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+		return S.plot
+	end
+	S.plot = nil
+	for _, plot in ipairs(plots and plots:GetChildren() or {}) do
+		if plot:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+			S.plot = plot
+		end
+	end
+	return S.plot
+end
+local function dig(root, path)
+	for name in string.gmatch(path, "[^/]+") do
+		root = root and root:FindFirstChild(name)
+	end
+	return root
+end
+-- travelling to a shop makes the game open that shop's panel
+local function closePanels()
+	if S.ui and type(S.ui.close) == "function" then
+		pcall(S.ui.close)
+	end
+end
+local function rootPart()
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if humanoid and root and humanoid.Health > 0 then
+		return root, humanoid
+	end
+	return nil, nil
+end
+local function flat(a, b)
+	local x, z = a.X - b.X, a.Z - b.Z
+	return math.sqrt(x * x + z * z)
+end
+local function distanceTo(position)
+	local root = rootPart()
+	return root and flat(root.Position, position) or math.huge
+end
+
+-- upgrade levels come with the farm state; the plot's own attributes back them up
+local function level(id)
+	return G.PurchaseMath.level(S.farm and S.farm.upgrades, id)
+end
+local function has(id)
+	if level(id) >= 1 then
+		return true
+	end
+	local plot = myPlot()
+	return plot ~= nil and plot:GetAttribute("Has" .. id) == true
+end
+local function wheelCount()
+	if S.farm and type(S.farm.wheels) == "table" then
+		return #S.farm.wheels
+	end
+	local count = 0
+	local folder = dig(myPlot(), "Wheels")
+	for _, wheel in ipairs(folder and folder:GetChildren() or {}) do
+		if wheel:GetAttribute("WheelId") ~= nil then
+			count = count + 1
+		end
+	end
+	return count
+end
+local function freeSlots()
+	return math.max(0, G.FarmMath.standSlots(S.farm) - wheelCount())
+end
+local function tankLitres()
+	local plot = myPlot()
+	return plot and tonumber(plot:GetAttribute("TankFill")) or 0
+end
+local function bucketRoom()
+	local farm = S.farm
+	return math.max(0, (tonumber(farm.bucketMax) or G.FarmMath.bucketLitres(farm)) - (tonumber(farm.bucket) or 0))
+end
+local function cashierActive()
+	local plot = myPlot()
+	return level("Cashier") >= 1 and not (plot and plot:GetAttribute("CashierOn") == false)
+end
+
+-- ============================ remotes ============================
+-- One list of everything that may be sent. The Store and Trade remotes aren't on it, so nothing here can
+-- open a Robux prompt or give a cow away.
+local GAPS = {
+	Range = G.RangeCfg.RequestGap,
+	Register = G.CustomersCfg.AnswerGap,
+	Shop = G.ShopCfg.RequestGap,
+	Farm = math.max(G.UpgradesCfg.RequestGap, G.RangeCfg.RequestGap),
+}
+local ALLOWED = {
+	Range = { Throw = true, LetGo = true, BuyLasso = true, EquipLasso = true, TakeBoost = true },
+	Register = { Accept = true, Haggle = true, HaggleTap = true, Decline = true },
+	Shop = { BuyFeed = true },
+	Farm = {
+		Feed = true, EquipBest = true, SellCows = true, OpenCrate = true, Daily = true, Gift = true,
+		QuestClaim = true, WinterPresent = true, LikeClaim = true, Rebirth = true,
+	},
+}
+local lastAsk = {}
+local function ask(channel, action, ...)
+	assert(ALLOWED[channel] and ALLOWED[channel][action], "blocked remote " .. tostring(channel) .. "." .. tostring(action))
+	-- the needle taps are timed, so they skip the queue; the answer before them was a gap ago already
+	if action ~= "HaggleTap" then
+		while running and os.clock() < (lastAsk[channel] or 0) do
+			task.wait()
+		end
+		if not running then
+			return nil
+		end
+	end
+	lastAsk[channel] = os.clock() + GAPS[channel] + jitter()
+	local remote = G.Net.func(channel)
+	local ok, a, b, c = pcall(remote.InvokeServer, remote, action, ...)
+	lastAsk[channel] = math.max(lastAsk[channel], os.clock() + GAPS[channel] * 0.5)
+	if not ok then
+		logLine("[ERR]", channel .. "." .. action, tostring(a))
+		return nil
+	end
+	return a, b, c
+end
+
+-- how early to send a timed tap so it lands on the server at the wanted moment
+local function lead()
+	local ok, ping = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
+	return math.clamp(ok and tonumber(ping) or 0.06, 0, 0.24) / 2
+end
+
+-- next moment a needle (the game's own function) crosses the middle of a zone
+local function crossing(needle, start, middle, from, period, tolerance)
+	local step = period / 400
+	local best, bestGap = nil, tolerance
+	for i = 0, 800 do
+		local t = from + i * step
+		local gap = math.abs(needle(start, t) - middle)
+		if gap < bestGap then
+			best, bestGap = t, gap
+		elseif best then
+			return best
+		end
+	end
+	return best
+end
+local function waitUntil(moment, alive)
+	while running and alive() do
+		if now() >= moment then
+			return true
+		end
+		RunService.Heartbeat:Wait()
+	end
+	return false
+end
+
+-- ============================ minigames ============================
+local Mini = { stir = nil, stirEnded = 0, pressAt = 0, pumping = false, pressDone = 0, tug = nil, result = nil, home = 0, trained = 0 }
+
+local function playStir(game_)
+	local Stir = G.CheeseCfg.Stir
+	local last = 0
+	while running and Mini.stir == game_ and not game_.ended do
+		local round, zone = game_.round, game_.zone
+		if round > game_.rounds or not zone then
+			task.wait()
+		else
+			local early = lead()
+			local from = math.max(now() + early, game_.start, last + Stir.MinTapGap + jitter() + early)
+			local at = crossing(G.StirMath.needle, game_.start, zone + Stir.ZoneWidth / 2, from, Stir.SweepPeriod, Stir.ZoneWidth / 4)
+			if not at or at > game_.start + game_.seconds then
+				return
+			end
+			if waitUntil(at - early, function()
+				return Mini.stir == game_ and not game_.ended and game_.round == round
+			end) then
+				G.Net.event("StirTap"):FireServer()
+				last = now()
+				local limit = os.clock() + 0.9
+				while running and game_.round == round and not game_.ended and os.clock() < limit do
+					task.wait()
+				end
+			end
+		end
+	end
+end
+
+track(G.Net.event("Stir").OnClientEvent:Connect(function(kind, data)
+	if type(data) ~= "table" then
+		data = {}
+	end
+	if kind == "Start" then
+		local game_ = { start = data.start, zone = data.zone, rounds = data.rounds or G.CheeseCfg.Stir.Rounds, seconds = data.seconds or G.CheeseCfg.Stir.Seconds, round = 1, at = os.clock() }
+		Mini.stir = game_
+		if CFG.Enabled and CFG.Mix and type(game_.start) == "number" then
+			playStir(game_)
+		end
+	elseif kind == "Auto" then
+		Mini.stir = { auto = true, seconds = data.seconds or G.CheeseCfg.AutoMixSeconds, round = 1, rounds = 0, at = os.clock() }
+	elseif kind == "Tap" and Mini.stir then
+		Mini.stir.zone = data.zone
+		Mini.stir.round = data.round or Mini.stir.round + 1
+	elseif kind == "End" and Mini.stir then
+		Mini.stir.ended = true
+		Mini.stirEnded = os.clock()
+		local grade = G.CheeseCfg.GradeById[data.grade]
+		if grade then
+			S.grade = S.grade and (S.grade * 0.8 + grade.Multiplier * 0.2) or grade.Multiplier
+			logLine("[MIX]", tostring(data.grade), data.auto and "(Auto-Mixer)" or ("(" .. tostring(data.hits) .. " hits)"))
+		end
+	end
+end))
+
+track(G.Net.event("PressGame").OnClientEvent:Connect(function(kind, data)
+	if kind == "Ready" then
+		Mini.pressAt = os.clock()
+	elseif kind == "Start" then
+		Mini.pumping = true
+		local press = G.CheeseCfg.Press
+		local limit = os.clock() + (press.Pumps + 6) * 0.4
+		if CFG.Enabled and CFG.Press then
+			while running and Mini.pumping and os.clock() < limit do
+				G.Net.event("PressTap"):FireServer()
+				task.wait(press.MinGap + jitter())
+			end
+		end
+	elseif kind == "Done" then
+		Mini.pumping = false
+		Mini.pressAt = 0
+		Mini.pressDone = os.clock()
+	end
+end))
+
+local function playTug(tug)
+	if not waitUntil(tug.startAt, function()
+		return Mini.tug == tug
+	end) then
+		return
+	end
+	local limit = os.clock() + G.LassoSeconds
+	while running and Mini.tug == tug and os.clock() < limit do
+		G.Net.event("LassoTap"):FireServer()
+		task.wait(G.RangeCfg.Struggle.MinTapGap + 0.004 + math.random() * 0.018)
+	end
+end
+G.LassoSeconds = math.max(G.RangeCfg.Struggle.MaxSeconds, G.RangeCfg.Struggle.First.MaxSeconds) + 1
+
+track(G.Net.event("Range").OnClientEvent:Connect(function(kind, data)
+	if type(data) ~= "table" or data.userId ~= LocalPlayer.UserId then
+		return
+	end
+	if kind == "Trained" then
+		Mini.trained = os.clock()
+		Proof.works("TRAIN")
+	elseif kind == "Struggle" then
+		local tug = { wildId = data.wildId, startAt = tonumber(data.startAt) or now() }
+		Mini.tug = tug
+		Mini.result = nil
+		if CFG.Enabled then
+			playTug(tug)
+		end
+	elseif kind == "End" then
+		Mini.tug = nil
+		Mini.result = { wildId = data.wildId, result = data.result }
+	elseif kind == "Home" then
+		Mini.home = os.clock()
+	end
+end))
+track(G.Net.event("Notice").OnClientEvent:Connect(function(notice)
+	local text = type(notice) == "table" and (notice.text or notice.code or notice.id) or notice
+	if type(text) == "string" then
+		S.notice, S.noticeAt = text, os.clock()
+		logLine("[GAME]", text)
+	end
+end))
+
+-- ============================ body ============================
+local Move = {}
+
+function Move.stop()
+	local root, humanoid = rootPart()
+	if root then
+		humanoid:MoveTo(root.Position)
+	end
+end
+
+local function route(from, to)
+	if math.abs(to.Y - from.Y) < 12 then
+		to = Vector3.new(to.X, from.Y, to.Z) -- prompts sit in the middle of solid machines
+	end
+	local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 6 })
+	local ok = pcall(path.ComputeAsync, path, from, to)
+	if ok and path.Status == Enum.PathStatus.Success then
+		return path:GetWaypoints()
+	end
+	return nil
+end
+
+-- Walks at the character's own speed. `where` returns the target each time, so moving calves are fine.
+-- `keep` may end the walk early by returning false.
+function Move.walk(where, stop, limit, keep)
+	local deadline = os.clock() + (limit or 60)
+	local tries = 0
+	while running and CFG.Enabled and os.clock() < deadline and tries < 6 do
+		local root, humanoid = rootPart()
+		local target = where()
+		if not root or not target or (keep and not keep()) then
+			Move.stop()
+			return false
+		end
+		if flat(root.Position, target) <= stop then
+			Move.stop()
+			return true
+		end
+		if humanoid.Sit then
+			humanoid.Sit = false
+		end
+		local points = route(root.Position, target)
+		if not points and flat(root.Position, target) > stop + 1 then
+			-- the target itself may be inside something solid: aim at the ground around it
+			for turn = 0, 5 do
+				local angle = turn * math.pi / 3
+				local around = target + Vector3.new(math.cos(angle), 0, math.sin(angle)) * math.max(2, stop * 0.8)
+				points = points or route(root.Position, Vector3.new(around.X, root.Position.Y, around.Z))
+			end
+		end
+		if not points then
+			points = { { Position = target } }
+		end
+		local moved, movedAt = root.Position, os.clock()
+		local blocked = false
+		for i = 1, #points do
+			local point = points[i]
+			if i > 1 or #points == 1 then
+				if point.Action == Enum.PathWaypointAction.Jump then
+					humanoid.Jump = true
+				end
+				humanoid:MoveTo(point.Position)
+				local sent = os.clock()
+				while running and CFG.Enabled do
+					task.wait(0.05)
+					root, humanoid = rootPart()
+					target = where()
+					if not root or not target or os.clock() > deadline or (keep and not keep()) then
+						Move.stop()
+						return false
+					end
+					if flat(root.Position, target) <= stop then
+						Move.stop()
+						return true
+					end
+					-- a haggle in progress is worth three seconds: walking out of reach would lose it
+					if S.haggling and not Mini.tug and LocalPlayer:GetAttribute("Leading") ~= true then
+						Move.stop()
+						while running and S.haggling do
+							task.wait(0.05)
+						end
+						moved, movedAt, sent = root.Position, os.clock(), 0
+					end
+					if flat(root.Position, point.Position) < 2.5 then
+						break
+					end
+					if flat(root.Position, moved) > 1.5 then
+						moved, movedAt = root.Position, os.clock()
+					elseif os.clock() - movedAt > 0.8 then
+						humanoid.Jump = true
+						if os.clock() - movedAt > 1.8 then
+							blocked = true
+							break
+						end
+					end
+					if os.clock() - sent > 1 then
+						humanoid:MoveTo(point.Position)
+						sent = os.clock()
+					end
+				end
+				-- a target that wandered off needs a new path
+				if blocked or not CFG.Enabled or flat(points[#points].Position, target) > math.max(8, stop) then
+					break
+				end
+			end
+		end
+		tries = blocked and tries + 1 or tries + 0.2
+	end
+	Move.stop()
+	return false
+end
+function Move.to(part, stop, limit, keep)
+	return Move.walk(function()
+		return part.Parent and part.Position or nil
+	end, stop, limit, keep)
+end
+
+local function leading()
+	return LocalPlayer:GetAttribute("Leading") == true
+end
+
+local trips = {}
+function Move.travel(place, arrived)
+	if leading() or not Proof.ok("TRAVEL") then
+		return false
+	end
+	while trips[1] and os.clock() - trips[1] > G.TravelCfg.WindowSeconds + 1 do
+		table.remove(trips, 1)
+	end
+	while running and S.haggling do
+		task.wait(0.05)
+	end
+	if #trips >= G.TravelCfg.MaxTrips then
+		task.wait(G.TravelCfg.WindowSeconds + 1 - (os.clock() - trips[1]) + jitter())
+	end
+	table.insert(trips, os.clock())
+	G.Net.event("Travel"):FireServer(place)
+	local limit = os.clock() + G.TravelCfg.StreamSeconds + 2
+	while running and os.clock() < limit do
+		task.wait(0.1)
+		if arrived() then
+			Proof.works("TRAVEL")
+			task.wait(0.3)
+			return true
+		end
+	end
+	Proof.miss("TRAVEL", "no arrival at " .. place)
+	return false
+end
+
+local function onFarmGround()
+	local ground = dig(myPlot(), "Ground")
+	local root = rootPart()
+	if not (ground and root) then
+		return false
+	end
+	local at = ground.CFrame:PointToObjectSpace(root.Position)
+	return math.abs(at.X) <= ground.Size.X / 2 and math.abs(at.Z) <= ground.Size.Z / 2
+end
+function Move.home()
+	if onFarmGround() then
+		return true
+	end
+	local spawn = dig(myPlot(), "Spawn")
+	if not spawn then
+		return false
+	end
+	if distanceTo(spawn.Position) > 90 and Move.travel("Home", onFarmGround) then
+		return true
+	end
+	return Move.to(spawn, 6, 90)
+end
+
+-- between the mixer and the till: both are in reach, and the Cashier isn't pushed aside
+local function basePoint()
+	local vat, till = dig(myPlot(), "Vat/PromptPart"), dig(myPlot(), "Shopfront/Till")
+	if not vat then
+		return nil
+	end
+	if not till then
+		return vat.Position
+	end
+	local way = Vector3.new(till.Position.X - vat.Position.X, 0, till.Position.Z - vat.Position.Z)
+	return vat.Position + way.Unit * 7.5
+end
+local function inTillReach()
+	local till = dig(myPlot(), "Shopfront/Till")
+	local root = rootPart()
+	return till ~= nil and root ~= nil and (root.Position - till.Position).Magnitude <= G.PlotCfg.Reach.Register - 4
+end
+
+-- ============================ prompts ============================
+local PROMPTS = { MilkPrompt = true, TankPrompt = true, VatPrompt = true, PressPrompt = true, PressSwitch = true, UpgradePrompt = true }
+local viaHold = {} -- prompt names that only answered to a real key hold
+
+-- Fires one of the listed prompts and waits for `worked` to turn true.
+local function usePrompt(prompt, worked, patience)
+	if not (prompt and prompt:IsA("ProximityPrompt") and PROMPTS[prompt.Name]) then
+		return false, "prompt missing"
+	end
+	local part = prompt.Parent
+	local root = rootPart()
+	if not root or (root.Position - part.Position).Magnitude > prompt.MaxActivationDistance then
+		return false, "too far from the prompt"
+	end
+	for _ = 1, 2 do
+		if not prompt.Enabled then
+			return false, "prompt is switched off"
+		end
+		local hold = viaHold[prompt.Name] or typeof(fireproximityprompt) ~= "function"
+		if hold then
+			prompt:InputHoldBegin()
+			task.wait(prompt.HoldDuration + 0.15)
+			prompt:InputHoldEnd()
+		else
+			-- stand there as long as the key would have been held
+			task.wait(prompt.HoldDuration + jitter())
+			fireproximityprompt(prompt)
+		end
+		local limit = os.clock() + (patience or 1.5)
+		repeat
+			task.wait(0.05)
+			if worked() then
+				return true
+			end
+		until not running or os.clock() > limit
+		if hold then
+			break
+		end
+		viaHold[prompt.Name] = true
+	end
+	viaHold[prompt.Name] = nil
+	return false, "no answer"
+end
+
+-- ============================ tools ============================
+local function findTool(attribute, value)
+	for _, holder in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChildOfClass("Backpack") }) do
+		for _, tool in ipairs(holder:GetChildren()) do
+			if tool:IsA("Tool") and tool:GetAttribute(attribute) == value then
+				return tool
+			end
+		end
+	end
+	return nil
+end
+local function hold(attribute, value)
+	local root, humanoid = rootPart()
+	local tool = root and findTool(attribute, value)
+	if not tool then
+		return false
+	end
+	if tool.Parent ~= LocalPlayer.Character then
+		humanoid:EquipTool(tool)
+		task.wait(0.15)
+	end
+	return tool.Parent == LocalPlayer.Character
+end
+
+-- ============================ plan ============================
+-- Pure decisions. Money, milk and strength come out of the game's own functions; the only guesses are
+-- the time shares in S, which are measured while the farm runs.
+local Plan = {}
+
+local function clone(t)
+	local out = {}
+	for k, v in pairs(t or {}) do
+		out[k] = v
+	end
+	return out
+end
+
+-- The farm state is only proven to carry a cow's id, breed, kg, muts, huge, grown and placed. Udder and
+-- boost times come from the cow's model, where the game's own tags read them.
+local FROM_MODEL = {
+	udder = "Udder", udderAt = "UdderAt", cloverFrom = "CloverFrom", cloverTo = "CloverTo",
+	born = "Born", grown = "Grown", growTo = "GrowTo",
+}
+local function cowModel(cow)
+	return dig(myPlot(), "Cows/Cow" .. tostring(cow.id))
+end
+local function record(cow)
+	local out = clone(cow)
+	local model = cow.placed and cowModel(cow) or nil
+	for field, attribute in pairs(FROM_MODEL) do
+		local value = model and model:GetAttribute(attribute)
+		out[field] = type(value) == "number" and value or tonumber(out[field]) or 0
+	end
+	out.pausedAt = tonumber(out.pausedAt) or 0
+	out.muts = type(out.muts) == "table" and out.muts or {}
+	return out
+end
+
+-- milk money per minute of one cow, before cheese and offers (BagMath.value = litres/min x price per litre)
+function Plan.cowValue(cow, t)
+	return G.BagMath.value(cow, t, S.farm.cows)
+end
+
+function Plan.wildCow(model)
+	local muts = {}
+	for id in string.gmatch(tostring(model:GetAttribute("Muts") or ""), "[^,]+") do
+		table.insert(muts, id)
+	end
+	local kg = model:GetAttribute("TrueKg")
+	return {
+		breed = model:GetAttribute("Breed"),
+		kg = type(kg) == "number" and kg or 0,
+		huge = model:GetAttribute("Huge") == true,
+		muts = muts,
+		-- with no weight shown, a "not grown" cow makes the game's math use the breed's average
+		grown = type(kg) == "number" and 0 or math.huge,
+	}
+end
+
+-- What a new cow has to beat: the weakest cow that would still have a pad.
+function Plan.bar(t)
+	local values = {}
+	for _, cow in ipairs(S.farm.cows) do
+		table.insert(values, Plan.cowValue(cow, t))
+	end
+	table.sort(values, function(a, b)
+		return a > b
+	end)
+	return values[G.FarmMath.spots(S.farm)] or 0
+end
+-- With selling off, every calf uses up a bag space for good, so the fuller the bag the bigger the step
+-- a calf has to be worth. Otherwise small steps fill it before the rare calves come.
+function Plan.gain(value, bar)
+	local need = 1 + CFG.MinGain / 100
+	if not CFG.SellCows and bar > 0 then
+		local size = tonumber(S.farm.bagSize) or G.StoreMath.bagSize(S.farm)
+		local used = G.FarmMath.storedCount(S.farm) / math.max(1, size)
+		need = need + 3 * used * used
+	end
+	if value <= bar * need then
+		return 0
+	end
+	return value - bar
+end
+
+function Plan.rank(rarity)
+	local row = G.CowsCfg.Rarities[rarity]
+	return row and row.Order or 0
+end
+
+-- average value of one rarity, weighted by the odds of the area it spawns in
+function Plan.rarityValue(rarity, t)
+	local best = 0
+	for _, area in ipairs(G.RangeCfg.Areas) do
+		if table.find(area.Rarities, rarity) then
+			local breeds = G.RangeMath.pool(area, t)
+			local sum, odds = 0, 0
+			for _, breed in ipairs(breeds) do
+				if breed.Rarity == rarity and breed.Odds > 0 then
+					sum = sum + breed.Odds * Plan.cowValue({ breed = breed.Id, kg = 0, muts = {}, grown = math.huge }, t)
+					odds = odds + breed.Odds
+				end
+			end
+			if odds > 0 then
+				best = math.max(best, sum / odds)
+			end
+		end
+	end
+	return best
+end
+
+-- the next rarity we can't hold yet whose average calf would earn a pad
+function Plan.goal(t)
+	local strength = G.RangeMath.playerStrength(S.farm)
+	local bar = Plan.bar(t)
+	for _, rarity in ipairs(G.CowsCfg.RarityOrder) do
+		local need = G.RangeMath.need(rarity)
+		if need > strength then
+			local gain = Plan.gain(Plan.rarityValue(rarity, t), bar)
+			if gain > 0 then
+				return { rarity = rarity, need = need, strength = strength, gain = gain }
+			end
+		end
+	end
+	return nil
+end
+
+-- ---- offers ----
+local function haggleRate()
+	return (S.hits + 8) / (S.tries + 9)
+end
+Plan.haggleRate = haggleRate
+
+function Plan.usualOffer()
+	local sum, weight = 0, 0
+	for _, kind in ipairs(G.CustomersCfg.Kinds) do
+		sum = sum + kind.Weight * (kind.OfferLow + kind.OfferHigh) / 2
+		weight = weight + kind.Weight
+	end
+	return sum / weight
+end
+function Plan.isSpecial(kindId)
+	local kind = G.OfferMath.kind(kindId)
+	return kind ~= nil and kind.OfferLow >= 2
+end
+
+-- Accept, Haggle, Decline or Leave (to the Cashier), by expected money.
+function Plan.offer(offer, price, kindId, wheels, slots, cashierLevel, canHaggle)
+	local special = Plan.isSpecial(kindId)
+	if special and not (cashierLevel > 0 and CFG.CashierSpecials) then
+		return "Accept", "x3 / x10 customer"
+	end
+	if special then
+		return "Leave", "the Cashier adds its cut"
+	end
+	-- a declined wheel goes to a later customer; that is worth less the fuller the stall is
+	local keep = price * Plan.usualOffer() * (1 - math.min(1, wheels / math.max(1, slots)))
+	local rate = haggleRate()
+	local haggled = canHaggle and rate * G.HaggleMath.offer(offer, S.accuracy) + (1 - rate) * keep or 0
+	local best, choice, why = offer, "Accept", "good as it is"
+	if haggled > best then
+		best, choice, why = haggled, "Haggle", string.format("worth about %s", short(haggled))
+	end
+	if cashierLevel > 0 then
+		local bargained = G.OfferMath.bargain(offer, cashierLevel)
+		if G.OfferMath.fair(bargained, price) and bargained >= best then
+			best, choice, why = bargained, "Leave", "the Cashier gets as much"
+		end
+	end
+	if keep > best then
+		choice, why = "Decline", "the wheel is worth more later"
+	end
+	return choice, why
+end
+
+-- ---- income ----
+-- $ per minute this farm would make with these upgrades. Used only to compare one farm with another.
+function Plan.income(farm, t)
+	local FM = G.FarmMath
+	local spots = FM.spots(farm)
+	local herd = {}
+	for _, cow in ipairs(farm.cows) do
+		local litres = G.CowMath.litresPerSecond({ kg = G.LimitedMath.shownKg(cow, t) }) * 60
+		if litres > 0 then
+			table.insert(herd, { litres = litres, value = Plan.cowValue(cow, t), byHand = not FM.fitsShed(cow) })
+		end
+	end
+	table.sort(herd, function(a, b)
+		return a.value > b.value
+	end)
+	local litres, worth, byHand = 0, 0, 0
+	local machine = FM.has(farm, "Machine")
+	for i = 1, math.min(spots, #herd) do
+		litres = litres + herd[i].litres
+		worth = worth + herd[i].value
+		if herd[i].byHand or not machine then
+			byHand = byHand + 1
+		end
+	end
+	if #herd < spots and #herd > 0 then
+		-- an empty pad will get a calf like the ones already here, later
+		local n = (spots - #herd) * 0.5
+		litres = litres + litres / #herd * n
+		worth = worth + worth / #herd * n
+		byHand = byHand + (machine and 0 or n)
+	end
+	if litres <= 0 then
+		return 0
+	end
+	local perLitre = worth / litres
+
+	local wheel = FM.wheelLitres(farm)
+	local customers = 60 / FM.customerInterval(farm)
+	local auto = machine and FM.has(farm, "Press") and FM.has(farm, "Stirrer")
+	local gap = S.collectGap
+	if auto then
+		gap = math.min(gap, FM.pressSeconds(farm) / 60 + 0.1)
+	end
+	if machine then
+		litres = math.min(litres, FM.tankLitres(farm) / gap)
+	end
+	local sold = math.min(litres, customers * wheel)
+
+	-- hands: pouring trips and hand milking have to fit in half the time
+	local pour = math.min(FM.vatLitres(farm), FM.standSlots(farm) * wheel)
+	local trip = math.max(8, S.batch - (FM.has(farm, "Stirrer") and G.CheeseCfg.Stir.Seconds - G.CheeseCfg.AutoMixSeconds or 0))
+	local work = (auto and 0 or sold / pour * trip) + byHand * 5 / (G.CowsCfg.UdderMinutes * 0.6)
+	local reach = math.min(1, 30 / math.max(work, 0.01))
+	-- time not spent on chores goes to calves and training; a fully free minute counts as a quarter extra
+	local freedom = 1 + 0.25 * (1 - math.min(1, work / 60))
+
+	local grade = FM.has(farm, "Stirrer") and G.CheeseCfg.GradeById[G.CheeseCfg.AutoStirGrade].Multiplier
+		or S.grade or G.CheeseCfg.GradeById.Perfect.Multiplier
+	local usual = Plan.usualOffer()
+	local mine = CFG.Haggle and math.max(1, haggleRate() * G.HaggleMath.offer(1000, S.accuracy) / 1000) or 1
+	local cashier = G.PurchaseMath.level(farm.upgrades, "Cashier")
+	local away = cashier > 0 and G.OfferMath.bargain(1000, cashier) / 1000 or 0.35
+	local offers = usual * (S.present * math.max(mine, cashier > 0 and away or 0) + (1 - S.present) * away)
+	return sold * reach * freedom * perLitre * grade * G.CheeseCfg.PriceMultiplier * offers
+		* G.StoreMath.cashMult(farm) * G.RebirthMath.cashMult(farm)
+end
+
+-- money that one more $ of milk turns into right now (small once the customers can't keep up)
+function Plan.milkToCash(t)
+	local farm = S.farm
+	local value = 0
+	local list = {}
+	for _, cow in ipairs(farm.cows) do
+		table.insert(list, Plan.cowValue(cow, t))
+	end
+	table.sort(list, function(a, b)
+		return a > b
+	end)
+	for i = 1, math.min(#list, G.FarmMath.spots(farm)) do
+		value = value + list[i]
+	end
+	return value > 0 and Plan.income(farm, t) / value or 0
+end
+
+-- ---- what to buy next ----
+-- Each option carries its price and how many minutes it takes to pay for itself.
+function Plan.options(t)
+	local farm = S.farm
+	local base = Plan.income(farm, t)
+	local out = {}
+	if CFG.BuyUpgrades and type(farm.upgrades) == "table" then
+		local signs = dig(myPlot(), "Upgrades")
+		for _, upgrade in ipairs(G.UpgradesCfg.List) do
+			local sign = G.PurchaseMath.sign(farm.upgrades, farm.cash, upgrade.Id)
+			if sign.price and not sign.needs and signs and signs:FindFirstChild("Sign" .. upgrade.Id) then
+				local after = clone(farm)
+				after.upgrades = clone(farm.upgrades)
+				after.upgrades[upgrade.Id] = sign.level + 1
+				local more = Plan.income(after, t) - base
+				if more > base * 0.001 and more > 0 then
+					table.insert(out, { kind = "Upgrade", id = upgrade.Id, name = upgrade.Name, price = sign.price, payback = sign.price / more })
+				end
+			end
+		end
+	end
+	local goal = CFG.Train and Plan.goal(t) or nil
+	local lasso = CFG.BuyLasso and G.RangeMath.nextLasso(farm) or nil
+	if goal and lasso and base > 0 then
+		local after = clone(farm)
+		after.range = clone(farm.range)
+		after.range.owned = clone(farm.range and farm.range.owned)
+		after.range.owned[lasso.Id] = true
+		after.range.equipped = lasso.Id
+		-- half the time goes to other work, so training minutes count double
+		local slow = G.RangeMath.trainHours(goal.strength, goal.need, G.RangeMath.gain(farm)) * 120
+		local fast = G.RangeMath.trainHours(goal.strength, goal.need, G.RangeMath.gain(after)) * 120
+		local earn = lasso.Price / base
+		if slow - fast > earn then
+			table.insert(out, { kind = "Lasso", id = lasso.Id, name = lasso.Name, price = lasso.Price, payback = earn * slow / (slow - fast) })
+		end
+	end
+	table.sort(out, function(a, b)
+		return a.payback < b.payback
+	end)
+	return out, base, goal
+end
+
+function Plan.choose(options, cash, perMinute)
+	local best, bestScore = nil, math.huge
+	for _, option in ipairs(options) do
+		option.wait = math.max(0, option.price - cash) / math.max(perMinute, 0.01)
+		if option.payback <= CFG.MaxPayback and option.wait + option.payback < bestScore then
+			best, bestScore = option, option.wait + option.payback
+		end
+	end
+	if not best or best.wait <= 0 then
+		return best, best
+	end
+	-- while saving for it, anything that pays itself back before then is free progress
+	for _, option in ipairs(options) do
+		if option.wait <= 0 and option.payback < best.wait then
+			return option, best
+		end
+	end
+	return nil, best
+end
+
+-- ---- food ----
+local heavier = {} -- breed|food -> average weight gain, sampled with the game's own roll
+local function weightGain(breed, food, effect)
+	local key = breed .. "|" .. food
+	if not heavier[key] then
+		local rng = Random.new(7)
+		local before, after = 0, 0
+		for _ = 1, 60 do
+			local cow = G.CowMath.roll(breed, rng, 0)
+			before = before + G.CowMath.milkShare(cow.kg)
+			G.CowMath.reweigh(cow, rng, effect.Rolls, effect.HugeChance)
+			after = after + G.CowMath.milkShare(cow.kg)
+		end
+		heavier[key] = after / before - 1
+	end
+	return heavier[key]
+end
+
+-- $ that one portion of this food makes on this cow; 0 when the game would refuse it
+function Plan.foodValue(food, cow, t, toCash)
+	local effect = G.CowMath.feedOutcome(cow, food, t)
+	if not effect then
+		return 0
+	end
+	local value = Plan.cowValue(cow, t) * toCash
+	if effect.Milk then
+		local left = math.max(0, cow.cloverTo - t)
+		return value * (effect.Milk.Seconds - left) / 60 * (G.FeedCfg.CloverMultiplier - 1)
+	elseif effect.Grow then
+		local saved = math.min(effect.Grow.Seconds, (cow.grown - t) / effect.Grow.Mult) * (effect.Grow.Mult - 1)
+		return value * saved / 60
+	elseif effect.Mutation then
+		local mutation = G.MutationsCfg.ById[effect.Mutation.Id]
+		return value * (mutation.Multiplier - 1) * effect.Mutation.Chance * CFG.MaxPayback
+	elseif effect.Heavier then
+		local bigger = clone(cow)
+		bigger.kg = math.min(G.CowMath.mostKg(cow), cow.kg * (1 + effect.Heavier.Share))
+		return math.max(0, Plan.cowValue(bigger, t) * toCash - value) * CFG.MaxPayback
+	elseif effect.Weight then
+		return value * weightGain(cow.breed, food.Id, effect.Weight) * CFG.MaxPayback
+	end
+	return 0
+end
+function Plan.bestCowFor(food, t, toCash)
+	local best, bestValue, sum = nil, 0, 0
+	for _, cow in ipairs(S.farm.cows) do
+		if cow.placed then
+			local value = Plan.foodValue(food, record(cow), t, toCash)
+			sum = sum + value
+			if value > bestValue then
+				best, bestValue = cow, value
+			end
+		end
+	end
+	return best, food.Herd and sum or bestValue
+end
+
+function Plan.carried(foodId)
+	local farm = S.farm
+	if type(farm.feed) == "table" then
+		return tonumber(farm.feed[foodId]) or 0
+	end
+	local tool = findTool("Feed", foodId)
+	return tool and tonumber(tool:GetAttribute("Count")) or tool and 1 or 0
+end
+
+-- is there a pad or a bag space for one more
+function Plan.room()
+	local placed, stored = 0, 0
+	for _, cow in ipairs(S.farm.cows) do
+		if cow.placed then
+			placed = placed + 1
+		else
+			stored = stored + 1
+		end
+	end
+	local size = tonumber(S.farm.bagSize) or G.StoreMath.bagSize(S.farm)
+	return math.max(0, G.FarmMath.spots(S.farm) - placed) + math.max(0, size - stored), size - stored
+end
+-- would the game's EQUIP BEST change anything
+function Plan.wantsEquip(t)
+	local ranked = G.BagMath.ranked(S.farm.cows, t)
+	for i = 1, math.min(#ranked, G.FarmMath.spots(S.farm)) do
+		if not ranked[i].placed then
+			return true
+		end
+	end
+	return false
+end
+
+-- ---- selling (off unless asked for) ----
+function Plan.keeps(cow, t, bar)
+	local breed = G.CowMath.breed(cow.breed)
+	if not breed or cow.placed or G.LimitedMath.isLimited(cow) then
+		return true
+	end
+	if Plan.rank(breed.Rarity) >= Plan.rank(CFG.KeepRarity) then
+		return true
+	end
+	if CFG.KeepHuge and cow.huge then
+		return true
+	end
+	if CFG.KeepMutated and (#G.CowMath.plain(cow.muts) > 0 or G.CowMath.stars(cow.muts) > 0) then
+		return true
+	end
+	for word in string.gmatch(string.lower(CFG.KeepList), "[^,]+") do
+		word = string.match(word, "^%s*(.-)%s*$")
+		if word ~= "" and (string.find(string.lower(breed.Name), word, 1, true) or string.lower(breed.Id) == word) then
+			return true
+		end
+	end
+	return Plan.cowValue(cow, t) >= bar
+end
+function Plan.sellList(t)
+	local bar = Plan.bar(t)
+	local list = {}
+	for _, cow in ipairs(S.farm.cows) do
+		if not Plan.keeps(cow, t, bar) then
+			table.insert(list, cow)
+		end
+	end
+	table.sort(list, function(a, b)
+		return Plan.cowValue(a, t) < Plan.cowValue(b, t)
+	end)
+	local ids = {}
+	for i = 1, math.min(#list, 10, G.BagMath.MaxSell) do
+		ids[i] = list[i].id
+	end
+	return ids
+end
+
+-- ============================ jobs ============================
+-- One worker walks and presses prompts. Every job returns true when it did something.
+local Do = {}
+local Quiet = {} -- job -> time it may run again
+
+local function quiet(key, seconds)
+	Quiet[key] = os.clock() + seconds
+end
+local function rested(key)
+	return os.clock() >= (Quiet[key] or 0)
+end
+local function status(text)
+	stats.status = text
+end
+local function spendable()
+	return S.farm.cash * (1 - CFG.Reserve / 100)
+end
+local function machineOn()
+	local plot = myPlot()
+	return has("Machine") and plot:GetAttribute("MachineOn") ~= false
+end
+local function autoPressing()
+	return has("Machine") and has("Press") and has("Stirrer") and myPlot():GetAttribute("PressOn") ~= false
+end
+-- litres worth pouring in one go: as many full wheels as the stall has room for
+local function batchTarget()
+	local farm = S.farm
+	local most = tonumber(farm.bucketMax) or G.FarmMath.bucketLitres(farm)
+	return math.min(most, freeSlots() * G.FarmMath.wheelLitres(farm))
+end
+
+function Do.press()
+	if not (CFG.Press and Proof.ok("PRESS") and rested("press")) then
+		return false
+	end
+	local prompt = dig(myPlot(), "Press/PromptPart/PressPrompt")
+	if not (prompt and prompt.Enabled) then
+		return false
+	end
+	status("squeezing cheese")
+	if not Move.to(prompt.Parent, 7, 25) then
+		quiet("press", 4)
+		return true
+	end
+	local from = os.clock()
+	local ok, why = usePrompt(prompt, function()
+		return Mini.pumping or Mini.pressDone > from
+	end, 2)
+	if not ok then
+		if why ~= "prompt is switched off" then
+			Proof.miss("PRESS", why)
+		end
+		quiet("press", 4)
+		return true
+	end
+	local limit = os.clock() + 12
+	while running and Mini.pressDone <= from and os.clock() < limit do
+		task.wait(0.05)
+	end
+	if Mini.pressDone > from then
+		Proof.works("PRESS")
+		stats.wheels = stats.wheels + 1
+		if S.mixFrom and os.clock() - S.mixFrom < 90 then
+			S.batch = S.batch * 0.7 + (os.clock() - S.mixFrom) * 0.3
+		end
+		task.wait(0.4)
+	else
+		Proof.miss("PRESS", "the pump bar never finished")
+	end
+	S.mixFrom = nil
+	return true
+end
+
+function Do.mix(small)
+	if not (CFG.Mix and Proof.ok("MIX") and rested("mix")) or freeSlots() <= 0 then
+		return false
+	end
+	local plot, farm = myPlot(), S.farm
+	if plot:GetAttribute("PressCheese") ~= nil then
+		return false
+	end
+	local bucket = tonumber(farm.bucket) or 0
+	if small then
+		-- the stall is empty: a small wheel now beats a big one later
+		if wheelCount() > 0 or bucket < math.max(G.CheeseCfg.MinPourLitres, G.FarmMath.wheelLitres(farm) * 0.06) then
+			return false
+		end
+	elseif bucket < math.max(G.CheeseCfg.MinPourLitres, batchTarget() * 0.97) then
+		return false
+	end
+	local prompt = dig(plot, "Vat/PromptPart/VatPrompt")
+	if not prompt then
+		return false
+	end
+	status(string.format("mixing %.0f L", bucket))
+	S.mixFrom = os.clock()
+	if not Move.to(prompt.Parent, 8, 25) then
+		quiet("mix", 4)
+		return true
+	end
+	if freeSlots() <= 0 then
+		return true -- the Auto-Press filled the stall on the way over
+	end
+	local from = os.clock()
+	local ok, why = usePrompt(prompt, function()
+		return Mini.stir ~= nil and Mini.stir.at > from or (S.noticeAt or 0) > from and S.notice == "StandFull"
+	end, 2.5)
+	if ok and not (Mini.stir and Mini.stir.at > from) then
+		quiet("mix", 5)
+		return true
+	end
+	if not ok then
+		Proof.miss("MIX", why)
+		quiet("mix", 5)
+		return true
+	end
+	Proof.works("MIX")
+	local limit = os.clock() + Mini.stir.seconds + 4
+	while running and Mini.stirEnded <= from and os.clock() < limit do
+		task.wait(0.05)
+	end
+	limit = os.clock() + 3
+	local press = dig(plot, "Press/PromptPart/PressPrompt")
+	while running and os.clock() < limit and not (press and press.Enabled) and Mini.pressAt <= from do
+		task.wait(0.05)
+	end
+	return true
+end
+
+function Do.collect()
+	if not (CFG.Collect and Proof.ok("COLLECT") and rested("collect") and has("Machine")) then
+		return false
+	end
+	local plot = myPlot()
+	local tank, bucket = tankLitres(), tonumber(S.farm.bucket) or 0
+	local want = math.min(batchTarget() - bucket, bucketRoom())
+	if want < 1 or tank < 1 then
+		return false
+	end
+	local empty = wheelCount() == 0
+	if tank < want * 0.95 and not empty then
+		return false
+	end
+	if empty and tank < math.max(5, G.FarmMath.wheelLitres(S.farm) * 0.1) then
+		return false
+	end
+	-- the Auto-Press with an Auto-Mixer makes the same Perfect wheel by itself: only help out when it falls behind
+	if autoPressing() and not empty and tank < G.FarmMath.tankLitres(S.farm) * 0.9 then
+		return false
+	end
+	local prompt = dig(plot, "Tank/PromptPart/TankPrompt")
+	if not prompt then
+		return false
+	end
+	status(string.format("collecting %.0f L", tank))
+	if not Move.to(prompt.Parent, 6.5, 25) then
+		quiet("collect", 4)
+		return true
+	end
+	local ok, why = usePrompt(prompt, function()
+		return (tonumber(S.farm.bucket) or 0) > bucket + 0.01
+	end, 2)
+	if ok then
+		Proof.works("COLLECT")
+		if S.collectedAt then
+			S.collectGap = S.collectGap * 0.7 + math.min(10, (os.clock() - S.collectedAt) / 60) * 0.3
+		end
+		S.collectedAt = os.clock()
+	else
+		Proof.miss("COLLECT", why)
+		quiet("collect", 5)
+	end
+	return true
+end
+
+function Do.milk()
+	if not (CFG.Milk and Proof.ok("MILK") and rested("milk")) then
+		return false
+	end
+	local room = bucketRoom()
+	local root = rootPart()
+	if room < 1 or not root then
+		return false
+	end
+	local t = now()
+	local machine = machineOn()
+	local hungry = wheelCount() == 0 and (tonumber(S.farm.bucket) or 0) < G.FarmMath.wheelLitres(S.farm)
+	local best, bestScore, bestModel
+	for _, cow in ipairs(S.farm.cows) do
+		if cow.placed and (not machine or not G.FarmMath.fitsShed(cow)) then
+			local model = cowModel(cow)
+			local full = record(cow)
+			if model and model:GetAttribute("TripRoute") == nil and G.CowMath.isGrown(full, t) then
+				local udder, most = G.CowMath.udder(full, t), G.CowMath.capacity(full)
+				if udder >= 0.5 and udder >= most * (hungry and 0.12 or G.ShedCfg.GoAt) and room >= math.min(udder * 0.5, 20) then
+					local prompt = model:FindFirstChild("MilkPrompt", true)
+					if prompt and prompt.Enabled then
+						local each = Plan.cowValue(cow, t) / math.max(0.001, G.CowMath.litresPerSecond(full) * 60)
+						local score = each * math.min(udder, room) / (flat(root.Position, prompt.Parent.Position) / 20 + 3)
+						if not best or score > bestScore then
+							best, bestScore, bestModel = prompt, score, model
+						end
+					end
+				end
+			end
+		end
+	end
+	if not best then
+		return false
+	end
+	status("milking " .. tostring(bestModel:GetAttribute("Breed")))
+	local before = tonumber(S.farm.bucket) or 0
+	if not Move.to(best.Parent, best.MaxActivationDistance * 0.6, 20) then
+		quiet("milk", 3)
+		return true
+	end
+	local ok, why = usePrompt(best, function()
+		return (tonumber(S.farm.bucket) or 0) > before + 0.001
+	end, 2.5)
+	if ok then
+		Proof.works("MILK")
+	else
+		Proof.miss("MILK", why)
+		quiet("milk", 3)
+	end
+	return true
+end
+
+-- Without the Auto-Mixer the Auto-Press turns good milk into Bronze, so it stays off until then.
+function Do.switch()
+	if not (CFG.ManagePress and Proof.ok("SWITCH") and rested("switch") and has("Press")) then
+		return false
+	end
+	local plot = myPlot()
+	local is = plot:GetAttribute("PressOn")
+	local want = has("Stirrer")
+	if type(is) ~= "boolean" or is == want then
+		return false
+	end
+	local prompt = dig(plot, "Press/PromptPart/PressSwitch")
+	if not prompt then
+		return false
+	end
+	status("Auto-Press " .. (want and "on" or "off"))
+	quiet("switch", 10)
+	if Move.to(prompt.Parent, 7, 25) then
+		local ok, why = usePrompt(prompt, function()
+			return plot:GetAttribute("PressOn") == want
+		end, 2)
+		if ok then
+			Proof.works("SWITCH")
+		else
+			Proof.miss("SWITCH", why)
+		end
+	end
+	return true
+end
+
+-- ---- cows ----
+function Do.equip()
+	if not (CFG.EquipBest and Proof.ok("EQUIP") and rested("equip")) or not Plan.wantsEquip(now()) then
+		return false
+	end
+	quiet("equip", 6)
+	local answer = ask("Farm", "EquipBest")
+	if answer == "Equipped" then
+		Proof.works("EQUIP")
+		logLine("[COWS] best cows are out")
+	elseif answer == "AlreadyBest" then
+		quiet("equip", 60)
+	else
+		Proof.miss("EQUIP", answer)
+		quiet("equip", 20)
+	end
+	return true
+end
+
+function Do.sell()
+	if not (CFG.SellCows and Proof.ok("SELL") and rested("sell")) then
+		return false
+	end
+	local _, bag = Plan.room()
+	if bag > 2 then
+		return false
+	end
+	quiet("sell", 20)
+	local ids = Plan.sellList(now())
+	if #ids == 0 then
+		return false
+	end
+	local answer, count, cash = ask("Farm", "SellCows", ids)
+	if answer == "Sold" then
+		Proof.works("SELL")
+		logLine("[COWS] sold", tostring(count or #ids), "weak cows for $" .. short(cash))
+	else
+		Proof.miss("SELL", answer)
+	end
+	return true
+end
+
+local function calfModel(wildId)
+	return dig(workspace, "WildCalves/Wild" .. tostring(wildId))
+end
+local function holdLasso()
+	return hold("Item", "Lasso")
+end
+
+-- best free calf we can hold; `top` keeps only the guaranteed spawns
+function Do.pick(top)
+	local folder = workspace:FindFirstChild("WildCalves")
+	local root, humanoid = rootPart()
+	if not (folder and root) or Plan.room() <= 0 then
+		return nil
+	end
+	local t = now()
+	local bar = Plan.bar(t)
+	local strength = G.RangeMath.playerStrength(S.farm)
+	local spawn = dig(myPlot(), "Spawn")
+	local from = Plan.rank(CFG.CatchFrom)
+	local best, bestScore
+	for _, model in ipairs(folder:GetChildren()) do
+		local id, need = model:GetAttribute("WildId"), model:GetAttribute("Strength")
+		if type(id) == "number" and type(need) == "number" and G.RangeMath.canHold(strength, need)
+			and model:GetAttribute("CaughtBy") == nil and model:GetAttribute("LedBy") == nil and model:GetAttribute("BeingBought") == nil
+			and (not top or model:GetAttribute("Guaranteed") == true)
+			and Plan.rank(model:GetAttribute("Rarity")) >= from
+			and os.clock() >= (S.bad[id] or 0)
+		then
+			local gain = Plan.gain(Plan.cowValue(Plan.wildCow(model), t), bar)
+			local at = model:GetPivot().Position
+			local there = flat(root.Position, at) / math.max(8, humanoid.WalkSpeed)
+			local leaves = tonumber(model:GetAttribute("Leaves"))
+			if gain > 0 and (not leaves or leaves - t > there * 1.3 + 5) then
+				local back = spawn and flat(spawn.Position, at) / math.max(8, humanoid.WalkSpeed) or there
+				local score = gain / (there + back + 20)
+				if not best or score > bestScore then
+					best, bestScore = { model = model, id = id, gain = gain, need = need }, score
+				end
+			end
+		end
+	end
+	return best
+end
+
+function Do.lead(wildId)
+	local model = wildId and calfModel(wildId)
+	if not model then
+		for _, calf in ipairs(workspace.WildCalves:GetChildren()) do
+			if calf:GetAttribute("LedBy") == LocalPlayer.UserId or calf:GetAttribute("CaughtBy") == LocalPlayer.UserId then
+				model = calf
+			end
+		end
+	end
+	status("leading a calf home")
+	local from = os.clock()
+	local lead_ = G.RangeCfg.Lead
+	local function still()
+		if Mini.home > from or not leading() then
+			return false
+		end
+		-- never outrun the rope
+		local limit = os.clock() + 4
+		while running and model and model.Parent and leading() and distanceTo(model:GetPivot().Position) > lead_.BreakDistance * 0.6 and os.clock() < limit do
+			Move.stop()
+			task.wait(0.1)
+		end
+		return true
+	end
+	local spawn, ground = dig(myPlot(), "Spawn"), dig(myPlot(), "Ground")
+	for _, stop in ipairs({ spawn, ground }) do
+		if stop and still() then
+			Move.to(stop, stop == ground and 10 or 4, lead_.MaxSeconds - 10, still)
+			local limit = os.clock() + 2
+			while running and leading() and Mini.home <= from and os.clock() < limit do
+				task.wait(0.1)
+			end
+		end
+	end
+	-- the leash clears a moment before the "Home" message lands
+	local grace = os.clock() + 1.5
+	while running and Mini.home <= from and not leading() and os.clock() < grace do
+		task.wait(0.05)
+	end
+	if Mini.home > from then
+		Proof.works("LEAD")
+		stats.caught = stats.caught + 1
+		quiet("equip", 0.5)
+		return true
+	end
+	if leading() then
+		Proof.miss("LEAD", "on the farm but still leading")
+		ask("Range", "LetGo")
+	else
+		logLine("[CALF] lost it on the way", tostring(S.notice or ""))
+	end
+	return true
+end
+
+function Do.hunt(top)
+	if not (CFG.Catch and Proof.ok("CATCH") and Proof.ok("LEAD") and rested("hunt")) or (top and not CFG.Guaranteed) then
+		return false
+	end
+	local pick = Do.pick(top)
+	if not pick then
+		return false
+	end
+	local model, id = pick.model, pick.id
+	local label = tostring(model:GetAttribute("Rarity")) .. " " .. tostring(model:GetAttribute("Breed"))
+	status("going for a " .. label)
+	logLine("[CALF]", label, "adds about", short(pick.gain), "milk $/min, strength", pick.need)
+	local bonus = math.clamp(tonumber(model:GetAttribute("ReachBonus")) or 0, 0, G.RangeCfg.MaxReachBonus)
+	local reach = G.RangeCfg.Reach + bonus - 5
+	local function free()
+		return model.Parent ~= nil and model:GetAttribute("CaughtBy") == nil and model:GetAttribute("LedBy") == nil and model:GetAttribute("BeingBought") == nil
+	end
+	local arrived = Move.walk(function()
+		return model.Parent and model:GetPivot().Position or nil
+	end, reach, 75, free)
+	if not arrived or not holdLasso() then
+		if not findTool("Item", "Lasso") then
+			Proof.miss("CATCH", "no lasso tool on the hotbar")
+		end
+		S.bad[id] = os.clock() + 45
+		return true
+	end
+	Mini.result = nil
+	local answer = ask("Range", "Throw", id)
+	if answer ~= "Thrown" then
+		logLine("[CALF] throw:", tostring(answer))
+		S.bad[id] = os.clock() + (answer == "TooFar" and 2 or 60)
+		if answer == nil then
+			Proof.miss("CATCH", "no answer to the throw")
+		elseif answer == "NoRoom" then
+			quiet("hunt", 60)
+		end
+		task.wait(0.3)
+		return true
+	end
+	status("reeling in a " .. label)
+	local limit = os.clock() + 6
+	while running and not Mini.tug and not Mini.result and os.clock() < limit do
+		task.wait(0.05)
+	end
+	if not Mini.tug and not Mini.result then
+		Proof.miss("CATCH", "the tug never started")
+		return true
+	end
+	limit = os.clock() + G.LassoSeconds
+	while running and not Mini.result and os.clock() < limit do
+		task.wait(0.05)
+	end
+	if Mini.result and Mini.result.result == "Caught" then
+		Proof.works("CATCH")
+		limit = os.clock() + 1.5
+		while running and not leading() and os.clock() < limit do
+			task.wait(0.05)
+		end
+		return Do.lead(id)
+	end
+	logLine("[CALF] got away:", tostring(Mini.result and Mini.result.result))
+	S.bad[id] = os.clock() + 20
+	task.wait(G.RangeCfg.Struggle.Cooldown + jitter())
+	return true
+end
+
+-- a guaranteed calf we could hold is seconds away: don't start a long walk now
+function Do.await()
+	if not (CFG.Catch and CFG.Guaranteed and Proof.ok("CATCH")) or Plan.room() <= 0 then
+		return false
+	end
+	local t = now()
+	local strength = G.RangeMath.playerStrength(S.farm)
+	for _, row in ipairs(G.RangeCfg.Guaranteed) do
+		local at = tonumber(workspace:GetAttribute(G.CountdownMath.attribute(row.Rarity)))
+		local left = at and at - t
+		if left and left > -2 and left < 12 and G.RangeMath.need(row.Rarity) <= strength
+			and Plan.gain(Plan.rarityValue(row.Rarity, t), Plan.bar(t)) > 0
+		then
+			status(string.format("%s calf in %.0f s", row.Rarity, math.max(0, left)))
+			task.wait(0.3)
+			return true
+		end
+	end
+	return false
+end
+
+function Do.train()
+	if not (CFG.Train and Proof.ok("TRAIN") and rested("train")) then
+		return false
+	end
+	local goal = S.goal
+	local stand = dig(myPlot(), "TrainingPost/Stand")
+	if not goal or not stand then
+		return false
+	end
+	status(string.format("training for %s: %s / %s", goal.rarity, short(G.RangeMath.playerStrength(S.farm)), short(goal.need)))
+	if not Move.to(stand, 1.2, 25) or not holdLasso() then
+		quiet("train", 5)
+		return true
+	end
+	local before = G.RangeMath.playerStrength(S.farm)
+	local from = os.clock()
+	S.trainFrom = S.trainFrom or from
+	while running and CFG.Enabled and os.clock() - from < 2.5 do
+		task.wait(0.1)
+	end
+	if Mini.trained > from or G.RangeMath.playerStrength(S.farm) > before then
+		Proof.works("TRAIN")
+		S.trainFrom = nil
+	elseif os.clock() - S.trainFrom > 9 then
+		Proof.miss("TRAIN", "standing on the post with the lasso adds no Strength")
+		S.trainFrom = nil
+	end
+	return true
+end
+
+-- ---- shopping ----
+function Do.lasso()
+	if not (CFG.BuyLasso and Proof.ok("LASSO") and rested("lasso")) then
+		return false
+	end
+	local farm = S.farm
+	local held = G.RangeMath.equipped(farm)
+	local best = held
+	for _, row in ipairs(G.RangeCfg.Lassos) do
+		if G.RangeMath.owns(farm, row.Id) and G.RangeMath.lassoMult(farm, row) > G.RangeMath.lassoMult(farm, best) then
+			best = row
+		end
+	end
+	if best == held then
+		return false
+	end
+	quiet("lasso", 10)
+	local answer = ask("Range", "EquipLasso", best.Id)
+	logLine("[LASSO] equip", best.Name, tostring(answer))
+	if answer == "Equipped" or answer == "Ok" then
+		Proof.works("LASSO")
+	else
+		Proof.miss("LASSO", answer)
+	end
+	return true
+end
+
+function Do.buy()
+	local option = S.next
+	if not option or not rested("buy") or spendable() < option.price then
+		return false
+	end
+	if option.kind == "Lasso" then
+		if not Proof.ok("LASSO") then
+			return false
+		end
+		quiet("buy", 3)
+		local answer = ask("Range", "BuyLasso", option.id)
+		task.wait(0.6)
+		if G.RangeMath.owns(S.farm, option.id) then
+			Proof.works("LASSO")
+			stats.bought = stats.bought + 1
+			logLine("[BUY]", option.name, "$" .. short(option.price))
+		else
+			Proof.miss("LASSO", answer)
+			quiet("buy", 15)
+		end
+		S.next = nil
+		return true
+	end
+	if not Proof.ok("UPGRADE") then
+		return false
+	end
+	local sign = dig(myPlot(), "Upgrades/Sign" .. option.id)
+	local prompt = sign and sign:FindFirstChild("UpgradePrompt", true)
+	if not (prompt and prompt.Enabled) then
+		quiet("buy", 5)
+		return false
+	end
+	status("buying " .. option.name)
+	local before = level(option.id)
+	if Move.to(prompt.Parent, 5, 30) and S.farm.cash >= option.price then
+		local ok, why = usePrompt(prompt, function()
+			return level(option.id) > before
+		end, 2)
+		if ok then
+			Proof.works("UPGRADE")
+			stats.bought = stats.bought + 1
+			logLine("[BUY]", option.name, "level", level(option.id), "$" .. short(option.price), string.format("pays back in %.0f min", option.payback))
+		else
+			Proof.miss("UPGRADE", why)
+			quiet("buy", 10)
+		end
+	else
+		quiet("buy", 5)
+	end
+	S.next = nil
+	return true
+end
+
+function Do.feed()
+	if not (CFG.Feed and Proof.ok("FEED") and rested("feed")) then
+		return false
+	end
+	local t = now()
+	local toCash = Plan.milkToCash(t)
+	local best, bestCow, bestValue = nil, nil, 0
+	for _, food in ipairs(G.FeedCfg.All) do
+		if Plan.carried(food.Id) > 0 and rested("feed" .. food.Id) then
+			local cow, value = Plan.bestCowFor(food, t, toCash)
+			if cow and value > bestValue then
+				best, bestCow, bestValue = food, cow, value
+			end
+		end
+	end
+	local model = bestCow and cowModel(bestCow)
+	if not model or model:GetAttribute("TripRoute") ~= nil then
+		quiet("feed", 3)
+		return false
+	end
+	status("feeding " .. best.Name .. " to " .. tostring(bestCow.breed))
+	local arrived = Move.walk(function()
+		return model.Parent and model:GetPivot().Position or nil
+	end, G.PlotCfg.Reach.Feed * 0.5, 20)
+	if not arrived or not hold("Feed", best.Id) then
+		quiet("feed" .. best.Id, 20)
+		return true
+	end
+	local count = Plan.carried(best.Id)
+	local answer = ask("Farm", "Feed", bestCow.id)
+	if answer == "Bought" then
+		Proof.works("FEED")
+		local limit = os.clock() + 1.5
+		while running and Plan.carried(best.Id) >= count and os.clock() < limit do
+			task.wait(0.05)
+		end
+	else
+		quiet("feed" .. best.Id, 60)
+		if answer == nil or answer == "NothingHeld" or answer == "NotHere" then
+			Proof.miss("FEED", answer)
+		end
+	end
+	return true
+end
+
+-- foods on today's shelf that make at least 1.5x their price
+function Plan.shopping(t)
+	local shelf = S.shops and S.shops.feed
+	local farm = S.farm
+	if type(shelf) ~= "table" or type(shelf.restock) ~= "number" then
+		return {}, 0
+	end
+	local stock = G.ShopMath.stockFor(shelf.stock, farm.feedShop, shelf.restock)
+	local toCash = Plan.milkToCash(t)
+	local list, total = {}, 0
+	for _, food in ipairs(G.FeedCfg.List) do
+		local left = G.ShopMath.left(stock, farm.feedShop, shelf.restock, food.Id)
+		if left > 0 and Plan.carried(food.Id) < 2 then
+			local _, value = Plan.bestCowFor(food, t, toCash)
+			if value > food.Price * 1.5 then
+				table.insert(list, { food = food, count = math.min(left, 2 - Plan.carried(food.Id)), value = value })
+				total = total + value - food.Price
+			end
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.value / a.food.Price > b.value / b.food.Price
+	end)
+	return list, total
+end
+
+function Do.shop()
+	if not (CFG.BuyFood and CFG.Feed and Proof.ok("FOOD") and Proof.ok("FEED") and Proof.ok("TRAVEL") and rested("shop")) or leading() then
+		return false
+	end
+	quiet("shop", 15)
+	if S.saving then
+		return false
+	end
+	local restock = S.shops and S.shops.feed and S.shops.feed.restock
+	if S.shoppedAt == restock and restock then
+		return false
+	end
+	local list, total = Plan.shopping(now())
+	-- the round trip costs about ten seconds of work
+	if #list == 0 or total < S.perMinute() / 6 then
+		return false
+	end
+	local budget = S.next and math.max(0, spendable() - S.next.price) or spendable() * 0.35
+	if budget < list[1].food.Price then
+		return false
+	end
+	status("food run")
+	S.shoppedAt = restock
+	local arrival = dig(workspace, G.TravelCfg.Places.Feed.Arrival)
+	if not arrival or not Move.travel("Feed", function()
+		return distanceTo(arrival.Position) <= G.TravelCfg.HereReach + 4
+	end) then
+		return true
+	end
+	for _, row in ipairs(list) do
+		for _ = 1, row.count do
+			if running and row.food.Price <= math.min(budget, S.farm.cash) then
+				local answer = ask("Shop", "BuyFeed", row.food.Id)
+				if answer == "Bought" or answer == "Ok" then
+					Proof.works("FOOD")
+					budget = budget - row.food.Price
+					logLine("[FOOD]", row.food.Name, "$" .. short(row.food.Price), "worth about $" .. short(row.value))
+				else
+					logLine("[FOOD]", row.food.Name, tostring(answer))
+					if answer == nil then
+						Proof.miss("FOOD", "no answer")
+					elseif answer == "TooPoor" then
+						budget = 0
+					end
+					break
+				end
+			end
+		end
+	end
+	closePanels()
+	Move.home()
+	closePanels()
+	return true
+end
+
+function Do.rebirth()
+	if not (CFG.Rebirth and Proof.ok("REBIRTH") and rested("rebirth")) or G.RebirthMath.check(S.farm) ~= G.RebirthCfg.Codes.Reborn then
+		return false
+	end
+	quiet("rebirth", 30)
+	local answer = ask("Farm", "Rebirth")
+	logLine("[REBIRTH]", tostring(answer))
+	if answer == G.RebirthCfg.Codes.Reborn then
+		Proof.works("REBIRTH")
+		S.next, S.grade = nil, nil
+		quiet("shop", 20)
+	else
+		Proof.miss("REBIRTH", answer)
+	end
+	return true
+end
+
+-- ============================ till ============================
+-- Answers over the register remote, so it runs beside whatever the worker is doing on the farm.
+local Till = { answered = {}, waiting = false }
+
+local function myOffer()
+	local folder = workspace:FindFirstChild("Customers")
+	for _, customer in ipairs(folder and folder:GetChildren() or {}) do
+		if customer:GetAttribute("Owner") == LocalPlayer.UserId and customer:GetAttribute("State") == "Offering"
+			and os.clock() >= (Till.answered[customer] or 0)
+		then
+			return customer
+		end
+	end
+	return nil
+end
+
+function Till.haggle(customer, id)
+	local answer = ask("Register", "Haggle", id)
+	if answer ~= "Haggling" then
+		return answer
+	end
+	local rules = G.CustomersCfg.Haggle
+	local limit = os.clock() + 2
+	while running and type(customer:GetAttribute("HaggleStart")) ~= "number" and os.clock() < limit do
+		task.wait()
+	end
+	local start, zone = customer:GetAttribute("HaggleStart"), customer:GetAttribute("HaggleZone")
+	if type(start) ~= "number" or type(zone) ~= "number" then
+		return "no needle"
+	end
+	local early = lead()
+	local from = math.max(now() + early, start) + 0.05
+	local at = crossing(G.HaggleMath.needle, start, zone + rules.ZoneWidth / 2, from, rules.SweepPeriod, rules.ZoneWidth / 4)
+	if not at or not waitUntil(at - early, function()
+		return customer.Parent ~= nil
+	end) then
+		return "no needle"
+	end
+	local before = tonumber(customer:GetAttribute("Offer")) or 0
+	local result = ask("Register", "HaggleTap", id)
+	S.tries = S.tries + 1
+	if result == "Sold" then
+		S.hits = S.hits + 1
+		stats.haggled = stats.haggled + 1
+		local after = tonumber(customer:GetAttribute("Offer")) or 0
+		if after > before and before > 0 then
+			local share = (after / before - 1 - rules.BonusMin) / (rules.BonusMax - rules.BonusMin)
+			S.accuracy = S.accuracy * 0.8 + math.clamp(share, 0, 1) * 0.2
+		end
+	elseif result == "Walked" then
+		stats.walked = stats.walked + 1
+	end
+	return result
+end
+
+function Till.answer(customer)
+	local offer, price = tonumber(customer:GetAttribute("Offer")) or 0, tonumber(customer:GetAttribute("Price")) or 0
+	local id, kind = customer:GetAttribute("Id"), customer:GetAttribute("Kind")
+	local cashier = cashierActive() and level("Cashier") or 0
+	local choice, why = Plan.offer(offer, price, kind, wheelCount(), G.FarmMath.standSlots(S.farm), cashier, CFG.Haggle and Proof.ok("HAGGLE"))
+	if choice == "Leave" then
+		-- if the Cashier hasn't taken it by then, it's looked at again without it
+		Till.answered[customer] = os.clock() + G.CustomersCfg.Cashier.AnswerSeconds + 2
+		if Till.left == customer then
+			choice, why = "Accept", "the Cashier didn't take it"
+		else
+			Till.left = customer
+			return
+		end
+	end
+	Till.answered[customer] = os.clock() + 5
+	local answer
+	if choice == "Haggle" then
+		S.haggling = true
+		local ok, result = pcall(Till.haggle, customer, id)
+		S.haggling = false
+		answer = ok and result or nil
+		if answer == "Sold" or answer == "Walked" then
+			Proof.works("HAGGLE")
+		elseif answer ~= "OfferGone" and answer ~= "Busy" then
+			Proof.miss("HAGGLE", answer)
+		end
+	else
+		answer = ask("Register", choice, id)
+	end
+	logLine("[TILL]", tostring(kind or "Regular"), "$" .. short(offer), "for a $" .. short(price), "wheel:", choice .. ",", why, "->", tostring(answer))
+	if answer == "Sold" or answer == "Declined" or answer == "Walked" then
+		Proof.works("TILL")
+	elseif answer ~= "OfferGone" and answer ~= "Busy" and choice ~= "Haggle" then
+		Proof.miss("TILL", answer)
+	end
+end
+
+function Till.loop()
+	while running do
+		task.wait(0.15)
+		if CFG.Enabled and CFG.Till and S.farm and myPlot() and Proof.ok("TILL") then
+			local reach = inTillReach()
+			S.present = S.present * 0.999 + (reach and 0.001 or 0)
+			local customer = myOffer()
+			Till.waiting = customer ~= nil and not reach and not cashierActive()
+			if customer and reach then
+				Till.answer(customer)
+			end
+			for old in pairs(Till.answered) do
+				if old.Parent == nil then
+					Till.answered[old] = nil
+				end
+			end
+		else
+			Till.waiting = false
+		end
+	end
+end
+function Do.till()
+	if not Till.waiting then
+		return false
+	end
+	status("customer at the till")
+	local base = basePoint()
+	if not base or not Move.walk(function()
+		return base
+	end, 4, 30, function()
+		return Till.waiting
+	end) then
+		return true
+	end
+	task.wait(0.4)
+	return true
+end
+
+-- ============================ free stuff ============================
+local Claims = { rest = {} }
+local function claim(key, action, argument, good)
+	if not Proof.ok("CLAIM") or os.clock() < (Claims.rest[key] or 0) then
+		return
+	end
+	Claims.rest[key] = os.clock() + 120
+	local answer = ask("Farm", action, argument)
+	logLine("[FREE]", key, tostring(answer))
+	if answer == good then
+		Proof.works("CLAIM")
+	elseif answer == nil then
+		Proof.miss("CLAIM", key)
+	end
+	return answer
+end
+
+function Claims.once()
+	local farm, t = S.farm, now()
+	if CFG.Gifts and type(farm.daily) == "table" and type(farm.gifts) == "table" then
+		local today = G.GiftMath.today(t)
+		local first = LocalPlayer:GetAttribute("FirstDay")
+		if G.GiftMath.daily(farm.daily, today, type(first) == "number" and first > 0 and first or nil) then
+			claim("daily gift", "Daily", nil, "Claimed")
+		end
+		local gifts = G.GiftMath.current(farm.gifts, today)
+		local played = G.GiftMath.played(farm.gifts, today, LocalPlayer:GetAttribute("GiftsFrom"), t)
+		for i = 1, #G.GiftsCfg.Playtime do
+			if G.GiftMath.check(gifts, i, played) == "Ready" then
+				claim("playtime gift " .. i, "Gift", i, "Claimed")
+			end
+		end
+	end
+	if CFG.Quests and type(farm.quests) == "table" then
+		for _, quest in ipairs(G.QuestsCfg.List) do
+			if G.QuestMath.check(farm, quest.Id, t) == "Ready" then
+				claim("quest " .. quest.Id, "QuestClaim", quest.Id, "Claimed")
+			end
+		end
+		if G.QuestMath.check(farm, G.QuestsCfg.ChestId, t) == "Ready" then
+			claim("quest chest", "QuestClaim", G.QuestsCfg.ChestId, "Claimed")
+		end
+	end
+	if CFG.WinterPresent and G.FestivalMath.presentAt(farm, t) == "Ready" then
+		claim("winter present", "WinterPresent", nil, "Ok")
+	end
+	if CFG.LikeReward and not Claims.liked and not G.LikeMath.claimed(farm) then
+		local answer = claim("like reward", "LikeClaim", nil, "Claimed")
+		if answer == "NotInGroup" then
+			logLine("[FREE] join the group once by hand, then re-run for the like reward")
+		end
+		Claims.liked = answer ~= nil and answer ~= "Busy"
+	end
+	if CFG.Crates and Proof.ok("CRATE") then
+		for _, kind in ipairs(G.CrateCfg.Kinds) do
+			if G.CrateMath.held(farm.store, kind) > 0 and Plan.room() > 0 and os.clock() >= (Claims.rest.crate or 0) then
+				Claims.rest.crate = os.clock() + G.CrateCfg.OpenGap + 2
+				local answer, prize = ask("Farm", "OpenCrate", kind)
+				logLine("[CRATE]", kind, tostring(answer), type(prize) == "table" and tostring(prize.breed or prize.Breed or "") or "")
+				if answer == "Ok" then
+					Proof.works("CRATE")
+				elseif answer == nil then
+					Proof.miss("CRATE", "no answer")
+				else
+					Claims.rest.crate = os.clock() + 120
+				end
+			end
+		end
+	end
+end
+
+function Claims.bubble()
+	local offer, id = LocalPlayer:GetAttribute("BoostOffer"), LocalPlayer:GetAttribute("BoostOfferId")
+	-- the third kind, "Paid", costs Robux and is never answered
+	if CFG.Bubble and (offer == "Free" or offer == "Taste") and type(id) == "number" and Claims.bubbled ~= id then
+		Claims.bubbled = id
+		logLine("[FREE] strength bubble", tostring(ask("Range", "TakeBoost", id)))
+	end
+end
+
+-- ============================ worker ============================
+local ORDER = {
+	Do.sell, Do.equip, Do.lasso, Do.rebirth,
+	function()
+		return Do.hunt(true)
+	end,
+	Do.press, Do.till, Do.mix, Do.collect, Do.milk,
+	function()
+		return Do.mix(true)
+	end,
+	Do.switch, Do.buy, Do.feed, Do.await, Do.shop,
+	function()
+		return Do.hunt(false)
+	end,
+	Do.train,
+}
+
+local function step()
+	if not S.farm then
+		status("waiting for the farm to load")
+		return false
+	end
+	if not myPlot() then
+		status("no plot yet")
+		return false
+	end
+	if not rootPart() then
+		status("respawning")
+		return false
+	end
+	if leading() then
+		return Do.lead(nil)
+	end
+	for _, job in ipairs(ORDER) do
+		if job() then
+			return true
+		end
+		if not running or not CFG.Enabled then
+			return false
+		end
+	end
+	local bag = Plan.room()
+	if bag <= 0 and CFG.Catch then
+		status("bag full: turn on Sell cows or sell by hand")
+	else
+		status("waiting for milk")
+	end
+	if rested("base") and not onFarmGround() then
+		quiet("base", 5)
+		Move.home()
+	elseif rested("base") then
+		quiet("base", 5)
+		local base = basePoint()
+		if base and distanceTo(base) > 8 then
+			Move.walk(function()
+				return base
+			end, 4, 20)
+		end
+	end
+	return false
+end
+
+local function guarded(name, f)
+	local ok, err = pcall(f)
+	if not ok then
+		logLine("[ERR]", name, tostring(err))
+		task.wait(1)
+	end
+	return ok and err
+end
+
+task.spawn(function()
+	while running do
+		if not CFG.Enabled then
+			status("paused")
+			task.wait(0.3)
+		elseif not guarded("worker", step) then
+			task.wait(0.25)
+		end
+	end
+end)
+task.spawn(function()
+	while running do
+		guarded("till", Till.loop)
+	end
+end)
+task.spawn(function()
+	while running do
+		task.wait(3)
+		if CFG.Enabled and S.farm and myPlot() then
+			guarded("plan", function()
+				local options, model, goal = Plan.options(now())
+				local earned = S.perMinute()
+				S.goal = goal
+				-- with Rebirth on, stop spending once its price is a quarter of an hour away
+				local rebirth = CFG.Rebirth and G.RebirthMath.nextPrice(S.farm) or nil
+				S.saving = rebirth ~= nil and (rebirth - S.farm.cash) / math.max(earned, 0.01) < 15
+				if S.saving then
+					S.next = nil
+					stats.plan = "saving for a rebirth, $" .. short(rebirth)
+					return
+				end
+				local pick, saving = Plan.choose(options, spendable(), earned > 0 and earned or model)
+				S.next = pick
+				if pick then
+					stats.plan = string.format("%s, $%s, pays back in %.0f min", pick.name, short(pick.price), pick.payback)
+				elseif saving then
+					stats.plan = string.format("saving for %s, $%s (%.0f min)", saving.name, short(saving.price), saving.wait)
+				else
+					stats.plan = "nothing worth buying"
+				end
+			end)
+		end
+	end
+end)
+task.spawn(function()
+	while running do
+		task.wait(2)
+		if CFG.Enabled and S.farm and myPlot() then
+			guarded("bubble", Claims.bubble)
+			if not G.TutorialMath.active(S.farm) and os.clock() >= (Claims.next or 0) then
+				Claims.next = os.clock() + 12
+				guarded("claims", Claims.once)
+			end
+		end
+	end
+end)
+
+-- Roblox drops an idle player at 20 minutes, and the game asks to be sent back in at 18. A small input on
+-- each Idled keeps both timers from getting there.
+track(LocalPlayer.Idled:Connect(function()
+	if CFG.AntiIdle and running then
+		pcall(function()
+			local user = game:GetService("VirtualUser")
+			user:CaptureController()
+			user:ClickButton2(Vector2.new())
+		end)
+	end
+end))
+local requeue = typeof(queue_on_teleport) == "function" and queue_on_teleport or typeof(queueonteleport) == "function" and queueonteleport or nil
+if CFG.Reload and requeue and not _G.__CheeseHubQueued then
+	_G.__CheeseHubQueued = true
+	pcall(requeue, string.format('if game.PlaceId == %d then repeat task.wait(1) until game:IsLoaded() loadstring(game:HttpGet("%s"))() end', PLACE, SOURCE))
+end
+logLine("[SET] Cheese Hub", BUILD, "prompts=" .. (typeof(fireproximityprompt) == "function" and "fireproximityprompt" or "key hold"))
+
+-- ============================ GUI (eulen style) ============================
+local T = {
+	bg = Color3.fromRGB(14, 14, 17),
+	bar = Color3.fromRGB(11, 11, 14),
+	side = Color3.fromRGB(16, 16, 20),
+	surf = Color3.fromRGB(22, 23, 28),
+	surf2 = Color3.fromRGB(28, 29, 35),
+	line = Color3.fromRGB(33, 35, 42),
+	text = Color3.fromRGB(232, 234, 239),
+	sub = Color3.fromRGB(140, 146, 158),
+	dim = Color3.fromRGB(92, 98, 110),
+	accent = Color3.fromRGB(59, 130, 246),
+	track = Color3.fromRGB(35, 37, 44),
+}
+if CFG.Theme == "turquoise" then
+	T.accent = Color3.fromRGB(43, 224, 196)
+end
+
+local function corner(o, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 6)
+	c.Parent = o
+	return c
+end
+local function stroke(o, col, th)
+	local s = Instance.new("UIStroke")
+	s.Color = col
+	s.Thickness = th or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = o
+	return s
+end
+local function padAll(o, l, t, r, b)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, l)
+	p.PaddingTop = UDim.new(0, t or l)
+	p.PaddingRight = UDim.new(0, r or l)
+	p.PaddingBottom = UDim.new(0, b or t or l)
+	p.Parent = o
+	return p
+end
+
+local function buildMenu()
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "CheeseHub_" .. tostring(math.random(1000, 9999))
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 9999
+	gui.IgnoreGuiInset = true
+	pcall(function()
+		gui.Parent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+	end)
+	if not gui.Parent then
+		gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	end
+
+	local win = Instance.new("Frame")
+	win.Size = UDim2.fromOffset(640, 440)
+	win.Position = UDim2.fromScale(0.5, 0.5)
+	win.AnchorPoint = Vector2.new(0.5, 0.5)
+	win.BackgroundColor3 = T.bg
+	win.BorderSizePixel = 0
+	win.Parent = gui
+	corner(win, 8)
+	stroke(win, T.accent, 1)
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(1, 0, 0, 38)
+	bar.BackgroundColor3 = T.bar
+	bar.BorderSizePixel = 0
+	bar.Parent = win
+	corner(bar, 8)
+	local barFlat = Instance.new("Frame")
+	barFlat.Size = UDim2.new(1, 0, 0, 10)
+	barFlat.Position = UDim2.new(0, 0, 1, -10)
+	barFlat.BackgroundColor3 = T.bar
+	barFlat.BorderSizePixel = 0
+	barFlat.Parent = bar
+
+	local logo = Instance.new("Frame")
+	logo.Size = UDim2.fromOffset(22, 22)
+	logo.Position = UDim2.fromOffset(12, 8)
+	logo.BackgroundColor3 = T.accent
+	logo.BorderSizePixel = 0
+	logo.Parent = bar
+	corner(logo, 6)
+	local li1 = Instance.new("Frame")
+	li1.Size = UDim2.fromOffset(8, 8)
+	li1.Position = UDim2.fromOffset(4, 4)
+	li1.BackgroundColor3 = T.bar
+	li1.BorderSizePixel = 0
+	li1.Parent = logo
+	corner(li1, 2)
+	local li2 = Instance.new("Frame")
+	li2.Size = UDim2.fromOffset(5, 5)
+	li2.Position = UDim2.fromOffset(12, 12)
+	li2.BackgroundColor3 = T.bar
+	li2.BorderSizePixel = 0
+	li2.Parent = logo
+	corner(li2, 2)
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Position = UDim2.fromOffset(44, 5)
+	titleLbl.Size = UDim2.fromOffset(360, 16)
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13
+	titleLbl.TextColor3 = T.text
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Text = "Cheese Hub"
+	titleLbl.Parent = bar
+	local subLbl = Instance.new("TextLabel")
+	subLbl.BackgroundTransparency = 1
+	subLbl.Position = UDim2.fromOffset(44, 20)
+	subLbl.Size = UDim2.fromOffset(380, 13)
+	subLbl.Font = Enum.Font.Gotham
+	subLbl.TextSize = 11
+	subLbl.TextColor3 = T.sub
+	subLbl.TextXAlignment = Enum.TextXAlignment.Left
+	subLbl.Text = "Start A Cheese Farm  ·  by 1xjo  ·  " .. BUILD
+	subLbl.Parent = bar
+
+	local function barBtn(x, glyph)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(26, 26)
+		b.Position = UDim2.new(1, x, 0, 6)
+		b.BackgroundColor3 = T.surf2
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 14
+		b.TextColor3 = T.sub
+		b.Text = glyph
+		b.Parent = bar
+		corner(b, 6)
+		return b
+	end
+	local closeBtn = barBtn(-32, "X")
+	local minBtn = barBtn(-62, "-")
+
+	local body = Instance.new("Frame")
+	body.Size = UDim2.new(1, 0, 1, -38)
+	body.Position = UDim2.fromOffset(0, 38)
+	body.BackgroundTransparency = 1
+	body.Parent = win
+
+	local side = Instance.new("Frame")
+	side.Size = UDim2.new(0, 120, 1, 0)
+	side.BackgroundColor3 = T.side
+	side.BorderSizePixel = 0
+	side.Parent = body
+	local sideCap = Instance.new("TextLabel")
+	sideCap.BackgroundTransparency = 1
+	sideCap.Position = UDim2.fromOffset(16, 12)
+	sideCap.Size = UDim2.fromOffset(90, 12)
+	sideCap.Font = Enum.Font.GothamBold
+	sideCap.TextSize = 10
+	sideCap.TextColor3 = T.dim
+	sideCap.TextXAlignment = Enum.TextXAlignment.Left
+	sideCap.Text = "MENU"
+	sideCap.Parent = side
+	local tabHolder = Instance.new("Frame")
+	tabHolder.Position = UDim2.fromOffset(8, 32)
+	tabHolder.Size = UDim2.new(1, -16, 1, -40)
+	tabHolder.BackgroundTransparency = 1
+	tabHolder.Parent = side
+	local tabLay = Instance.new("UIListLayout")
+	tabLay.Padding = UDim.new(0, 4)
+	tabLay.Parent = tabHolder
+
+	local content = Instance.new("Frame")
+	content.Position = UDim2.fromOffset(120, 0)
+	content.Size = UDim2.new(1, -120, 1, 0)
+	content.BackgroundColor3 = T.bg
+	content.BorderSizePixel = 0
+	content.Parent = body
+
+	local footer = Instance.new("Frame")
+	footer.Size = UDim2.new(1, 0, 0, 26)
+	footer.Position = UDim2.new(0, 0, 1, -26)
+	footer.BackgroundColor3 = T.bar
+	footer.BorderSizePixel = 0
+	footer.Parent = content
+	local fdot = Instance.new("Frame")
+	fdot.Size = UDim2.fromOffset(7, 7)
+	fdot.Position = UDim2.fromOffset(12, 10)
+	fdot.BackgroundColor3 = T.accent
+	fdot.BorderSizePixel = 0
+	fdot.Parent = footer
+	corner(fdot, 4)
+	local statusLbl = Instance.new("TextLabel")
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Position = UDim2.fromOffset(26, 0)
+	statusLbl.Size = UDim2.new(1, -36, 1, 0)
+	statusLbl.Font = Enum.Font.Gotham
+	statusLbl.TextSize = 11
+	statusLbl.TextColor3 = T.sub
+	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	statusLbl.Text = "idle"
+	statusLbl.Parent = footer
+
+	local pageArea = Instance.new("Frame")
+	pageArea.Size = UDim2.new(1, 0, 1, -26)
+	pageArea.BackgroundTransparency = 1
+	pageArea.Parent = content
+
+	local ord = {}
+	local redraw = {} -- repaints every control after a config load
+	local function nextOrd(colv)
+		ord[colv] = (ord[colv] or 0) + 1
+		return ord[colv]
+	end
+	local function addHeader(colv, txt, first)
+		local h = Instance.new("TextLabel")
+		h.Size = UDim2.new(1, 0, 0, first and 16 or 26)
+		h.LayoutOrder = nextOrd(colv)
+		h.BackgroundTransparency = 1
+		h.Font = Enum.Font.GothamBold
+		h.TextSize = 10
+		h.TextColor3 = T.sub
+		h.TextXAlignment = Enum.TextXAlignment.Left
+		h.TextYAlignment = Enum.TextYAlignment.Bottom
+		h.Text = string.upper(txt)
+		h.Parent = colv
+	end
+	local function addCheck(colv, key, label, onChange)
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, 0, 0, 28)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.AutoButtonColor = false
+		row.Text = ""
+		row.Parent = colv
+		local box = Instance.new("Frame")
+		box.Size = UDim2.fromOffset(17, 17)
+		box.Position = UDim2.fromOffset(0, 6)
+		box.BackgroundColor3 = CFG[key] and T.accent or T.surf
+		box.BorderSizePixel = 0
+		box.Parent = row
+		corner(box, 4)
+		local bst = stroke(box, CFG[key] and T.accent or T.line, 1)
+		local tick = Instance.new("TextLabel")
+		tick.BackgroundTransparency = 1
+		tick.Size = UDim2.fromScale(1, 1)
+		tick.Font = Enum.Font.GothamBold
+		tick.TextSize = 12
+		tick.TextColor3 = Color3.fromRGB(255, 255, 255)
+		tick.Text = "✓"
+		tick.Visible = CFG[key] == true
+		tick.Parent = box
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Position = UDim2.fromOffset(27, 0)
+		lbl.Size = UDim2.new(1, -27, 1, 0)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = CFG[key] and T.text or T.sub
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
+		local function render()
+			box.BackgroundColor3 = CFG[key] and T.accent or T.surf
+			bst.Color = CFG[key] and T.accent or T.line
+			tick.Visible = CFG[key] == true
+			lbl.TextColor3 = CFG[key] and T.text or T.sub
+		end
+		row.Activated:Connect(function()
+			CFG[key] = not CFG[key]
+			logLine("[SET]", key, "=", tostring(CFG[key]))
+			render()
+			if onChange then
+				pcall(onChange, CFG[key])
+			end
+			saveConfig()
+		end)
+		return render
+	end
+	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange, fmtFn, editable, parseFn)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 46)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.Parent = colv
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Size = UDim2.new(1, editable and -92 or -76, 0, 18)
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
+		lbl.Position = UDim2.fromOffset(0, 2)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = T.text
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
+		local val
+		if editable then
+			-- typable value box, kept in sync with the slider
+			val = Instance.new("TextBox")
+			val.Size = UDim2.fromOffset(86, 20)
+			val.Position = UDim2.new(1, -86, 0, 1)
+			val.BackgroundColor3 = T.surf
+			val.BorderSizePixel = 0
+			val.ClearTextOnFocus = false
+			val.TextEditable = true
+			val.Font = Enum.Font.GothamBold
+			val.TextSize = 12
+			val.TextColor3 = T.accent
+			val.TextXAlignment = Enum.TextXAlignment.Right
+			val.Parent = row
+			corner(val, 4)
+			stroke(val, T.line, 1)
+			local vpad = Instance.new("UIPadding")
+			vpad.PaddingRight = UDim.new(0, 6)
+			vpad.PaddingLeft = UDim.new(0, 6)
+			vpad.Parent = val
+		else
+			val = Instance.new("TextLabel")
+			val.Size = UDim2.fromOffset(72, 18)
+			val.Position = UDim2.new(1, -72, 0, 2)
+			val.BackgroundTransparency = 1
+			val.Font = Enum.Font.GothamBold
+			val.TextSize = 12
+			val.TextColor3 = T.accent
+			val.TextXAlignment = Enum.TextXAlignment.Right
+			val.Parent = row
+		end
+		local track = Instance.new("Frame")
+		track.Size = UDim2.new(1, 0, 0, 6)
+		track.Position = UDim2.fromOffset(0, 28)
+		track.BackgroundColor3 = T.track
+		track.BorderSizePixel = 0
+		track.Parent = row
+		corner(track, 3)
+		local fill = Instance.new("Frame")
+		fill.BackgroundColor3 = T.accent
+		fill.BorderSizePixel = 0
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.Parent = track
+		corner(fill, 3)
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(12, 12)
+		knob.AnchorPoint = Vector2.new(0.5, 0.5)
+		knob.Position = UDim2.new(0, 0, 0.5, 0)
+		knob.BackgroundColor3 = Color3.fromRGB(245, 248, 252)
+		knob.BorderSizePixel = 0
+		knob.Parent = track
+		corner(knob, 6)
+		local function fmt(v)
+			if fmtFn then
+				return fmtFn(v)
+			end
+			if step < 1 then
+				return string.format("%.2f%s", v, suffix or "")
+			end
+			return string.format("%d%s", math.floor(v + 0.5), suffix or "")
+		end
+		local function apply(v)
+			v = math.clamp(v, lo, hi)
+			v = lo + math.floor((v - lo) / step + 0.5) * step
+			v = math.clamp(v, lo, hi)
+			CFG[key] = v
+			local a = (hi > lo) and (v - lo) / (hi - lo) or 0
+			fill.Size = UDim2.new(a, 0, 1, 0)
+			knob.Position = UDim2.new(a, 0, 0.5, 0)
+			val.Text = fmt(v)
+		end
+		apply(CFG[key] or lo)
+		table.insert(redraw, function()
+			apply(CFG[key])
+		end)
+		local dragging = false
+		local function fromX(px)
+			local a = math.clamp((px - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+			apply(lo + a * (hi - lo))
+		end
+		track.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				fromX(i.Position.X)
+			end
+		end)
+		table.insert(connections, UserInputService.InputChanged:Connect(function(i)
+			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				fromX(i.Position.X)
+			end
+		end))
+		table.insert(connections, UserInputService.InputEnded:Connect(function(i)
+			if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) and dragging then
+				dragging = false
+				logLine("[SET]", key, "=", tostring(CFG[key]), "(" .. val.Text .. ")")
+				if onChange then
+					pcall(onChange, CFG[key])
+				end
+				saveConfig()
+			end
+		end))
+		if editable then
+			val.FocusLost:Connect(function()
+				-- pull the first number out of whatever was typed (strips " P", commas, etc.)
+				local num
+				if parseFn then
+					num = parseFn(val.Text)
+				else
+					num = tonumber((string.gsub(val.Text, "[^%d%.]", "")))
+				end
+				if num then
+					apply(num)
+					logLine("[SET]", key, "=", tostring(CFG[key]), "(typed " .. tostring(num) .. ")")
+					if onChange then
+						pcall(onChange, CFG[key])
+					end
+					saveConfig()
+				else
+					apply(CFG[key] or lo) -- bad input, restore
+				end
+			end)
+		end
+	end
+	local function addButton(colv, label, onClick)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, 0, 0, 32)
+		b.LayoutOrder = nextOrd(colv)
+		b.BackgroundColor3 = T.accent
+		b.AutoButtonColor = true
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 13
+		b.TextColor3 = Color3.fromRGB(8, 14, 20)
+		b.Text = label
+		b.Parent = colv
+		corner(b, 6)
+		b.Activated:Connect(function()
+			pcall(onClick)
+		end)
+		return b
+	end
+	local function addText(colv, txt)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, 0, 0, 20)
+		l.LayoutOrder = nextOrd(colv)
+		l.BackgroundTransparency = 1
+		l.Font = Enum.Font.Gotham
+		l.TextSize = 12
+		l.TextColor3 = T.dim
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextTruncate = Enum.TextTruncate.AtEnd
+		l.Text = txt
+		l.Parent = colv
+		return l
+	end
+
+	local pages = {}
+	local function makePage(name)
+		local page = Instance.new("Frame")
+		page.Name = name
+		page.Size = UDim2.fromScale(1, 1)
+		page.BackgroundTransparency = 1
+		page.Visible = false
+		page.Parent = pageArea
+		local function makeCol(xScale, xOff, wAdj)
+			local col = Instance.new("ScrollingFrame")
+			col.Size = UDim2.new(0.5, wAdj, 1, -24)
+			col.Position = UDim2.new(xScale, xOff, 0, 14)
+			col.BackgroundTransparency = 1
+			col.BorderSizePixel = 0
+			col.ScrollBarThickness = 3
+			col.ScrollBarImageColor3 = T.line
+			col.CanvasSize = UDim2.new()
+			col.AutomaticCanvasSize = Enum.AutomaticSize.Y
+			col.Parent = page
+			padAll(col, 16, 0, 14, 10)
+			local lay = Instance.new("UIListLayout")
+			lay.Padding = UDim.new(0, 2)
+			lay.SortOrder = Enum.SortOrder.LayoutOrder
+			lay.Parent = col
+			return col
+		end
+		local L = makeCol(0, 0, -16)
+		local R = makeCol(0.5, 8, -24)
+		local divider = Instance.new("Frame")
+		divider.Size = UDim2.new(0, 1, 1, -36)
+		divider.Position = UDim2.new(0.5, 0, 0, 18)
+		divider.BackgroundColor3 = T.line
+		divider.BorderSizePixel = 0
+		divider.Parent = page
+		pages[name] = page
+		return page, L, R
+	end
+
+	local tabBtns = {}
+	local function selectTab(name)
+		for n, p in pairs(pages) do
+			p.Visible = (n == name)
+		end
+		for n, t in pairs(tabBtns) do
+			local on = (n == name)
+			t.bg.BackgroundTransparency = on and 0 or 1
+			t.barI.Visible = on
+			t.lbl.TextColor3 = on and T.text or T.sub
+		end
+	end
+	local function addTab(name)
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(1, 0, 0, 34)
+		holder.BackgroundTransparency = 1
+		holder.LayoutOrder = #tabBtns + 1
+		holder.Parent = tabHolder
+		local bg = Instance.new("TextButton")
+		bg.Size = UDim2.fromScale(1, 1)
+		bg.BackgroundColor3 = T.surf2
+		bg.BackgroundTransparency = 1
+		bg.AutoButtonColor = false
+		bg.Text = ""
+		bg.Parent = holder
+		corner(bg, 6)
+		local barI = Instance.new("Frame")
+		barI.Size = UDim2.fromOffset(3, 16)
+		barI.Position = UDim2.fromOffset(2, 9)
+		barI.BackgroundColor3 = T.accent
+		barI.BorderSizePixel = 0
+		barI.Visible = false
+		barI.Parent = holder
+		corner(barI, 2)
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Position = UDim2.fromOffset(16, 0)
+		lbl.Size = UDim2.new(1, -20, 1, 0)
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 12
+		lbl.TextColor3 = T.sub
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = name
+		lbl.Parent = holder
+		tabBtns[name] = { bg = bg, barI = barI, lbl = lbl }
+		bg.Activated:Connect(function()
+			selectTab(name)
+		end)
+	end
+
+	local function uiNotify(txt)
+		local n = Instance.new("TextLabel")
+		n.AnchorPoint = Vector2.new(0.5, 0)
+		n.Position = UDim2.new(0.5, 0, 0, 6)
+		n.Size = UDim2.fromOffset(300, 30)
+		n.BackgroundColor3 = T.surf2
+		n.BorderSizePixel = 0
+		n.Font = Enum.Font.GothamMedium
+		n.TextSize = 12
+		n.TextColor3 = T.text
+		n.Text = txt
+		n.Parent = gui
+		corner(n, 6)
+		stroke(n, T.accent, 1)
+		task.spawn(function()
+			task.wait(2.4)
+			n:Destroy()
+		end)
+	end
+
+	-- typed text setting
+	local function addBox(colv, key, label, hint)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 48)
+		row.LayoutOrder = nextOrd(colv)
+		row.BackgroundTransparency = 1
+		row.Parent = colv
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Size = UDim2.new(1, 0, 0, 18)
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextColor3 = T.text
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Text = label
+		lbl.Parent = row
+		local box = Instance.new("TextBox")
+		box.Size = UDim2.new(1, 0, 0, 24)
+		box.Position = UDim2.fromOffset(0, 20)
+		box.BackgroundColor3 = T.surf
+		box.BorderSizePixel = 0
+		box.ClearTextOnFocus = false
+		box.Font = Enum.Font.Gotham
+		box.TextSize = 12
+		box.TextColor3 = T.text
+		box.PlaceholderText = hint
+		box.PlaceholderColor3 = T.dim
+		box.TextXAlignment = Enum.TextXAlignment.Left
+		box.TextTruncate = Enum.TextTruncate.AtEnd
+		box.Text = CFG[key]
+		box.Parent = row
+		corner(box, 4)
+		stroke(box, T.line, 1)
+		padAll(box, 8, 0, 8, 0)
+		box.FocusLost:Connect(function()
+			CFG[key] = box.Text
+			logLine("[SET]", key, "=", box.Text)
+			saveConfig()
+		end)
+		table.insert(redraw, function()
+			box.Text = CFG[key]
+		end)
+	end
+	-- button that steps through the rarities
+	local function addRarity(colv, key, label)
+		local b
+		local function render()
+			b.Text = label .. ": " .. CFG[key]
+		end
+		b = addButton(colv, "", function()
+			local list = G.CowsCfg.RarityOrder
+			CFG[key] = list[(table.find(list, CFG[key]) or 0) % #list + 1]
+			logLine("[SET]", key, "=", CFG[key])
+			render()
+			saveConfig()
+		end)
+		b.Size = UDim2.new(1, 0, 0, 26)
+		b.BackgroundColor3 = T.surf2
+		b.TextColor3 = T.text
+		b.TextSize = 12
+		render()
+		table.insert(redraw, render)
+	end
+	-- a checkbox that also clears its feature's failed live checks when it's switched back on
+	local function check(colv, key, label)
+		table.insert(redraw, (addCheck(colv, key, label, function(on)
+			if on then
+				Proof.reset(key)
+			end
+		end)))
+	end
+
+	addTab("FARM")
+	addTab("CALVES")
+	addTab("SHOP")
+	addTab("CONFIG")
+
+	local _, fL, fR = makePage("FARM")
+	addHeader(fL, "Auto farm", true)
+	check(fL, "Enabled", "Run")
+	addHeader(fL, "Cheese")
+	check(fL, "Milk", "Hand-milk cows")
+	check(fL, "Collect", "Collect the tank")
+	check(fL, "Mix", "Mix and stir")
+	check(fL, "Press", "Squeeze")
+	check(fL, "ManagePress", "Manage the Auto-Press")
+	addHeader(fL, "Till")
+	check(fL, "Till", "Answer customers")
+	check(fL, "Haggle", "Haggle")
+	check(fL, "CashierSpecials", "Cashier takes x3 / x10")
+	addHeader(fL, "Cows")
+	check(fL, "Feed", "Feed cows")
+	addHeader(fR, "Now", true)
+	local taskLine = addText(fR, "")
+	taskLine.TextColor3 = T.text
+	taskLine.TextWrapped = true
+	taskLine.Size = UDim2.new(1, 0, 0, 34)
+	local cashLine = addText(fR, "")
+	local strengthLine = addText(fR, "")
+	local goalLine = addText(fR, "")
+	addHeader(fR, "Next buy")
+	local planLine = addText(fR, "")
+	planLine.TextWrapped = true
+	planLine.Size = UDim2.new(1, 0, 0, 34)
+	planLine.TextYAlignment = Enum.TextYAlignment.Top
+	addHeader(fR, "This session")
+	local wheelLine = addText(fR, "")
+	local haggleLine = addText(fR, "")
+	local calfLine = addText(fR, "")
+	local buyLine = addText(fR, "")
+
+	local _, cL, cR = makePage("CALVES")
+	addHeader(cL, "Catching", true)
+	check(cL, "Catch", "Catch better calves")
+	check(cL, "Guaranteed", "Go for guaranteed spawns")
+	check(cL, "Train", "Train for the next rarity")
+	check(cL, "EquipBest", "Keep the best cows out")
+	addSlider(cL, "MinGain", "Must beat old cow by", 0, 100, 1, "%")
+	addRarity(cL, "CatchFrom", "Catch from")
+	addHeader(cR, "Sell stored cows", true)
+	check(cR, "SellCows", "Sell when the bag is full")
+	addHeader(cR, "Never sell")
+	addRarity(cR, "KeepRarity", "This rarity and up")
+	check(cR, "KeepHuge", "Huge cows")
+	check(cR, "KeepMutated", "Mutated or starred cows")
+	addBox(cR, "KeepList", "These breeds", "Panda, Bee Cow")
+	addText(cR, "placed and limited cows stay")
+
+	local _, sL, sR = makePage("SHOP")
+	addHeader(sL, "Spend cash", true)
+	check(sL, "BuyUpgrades", "Upgrades")
+	check(sL, "BuyLasso", "Lassos")
+	check(sL, "BuyFood", "Food")
+	addSlider(sL, "MaxPayback", "Longest payback", 5, 1440, 5, " min")
+	addSlider(sL, "Reserve", "Never spend", 0, 90, 5, "%")
+	addHeader(sR, "Free stuff", true)
+	check(sR, "Gifts", "Daily and playtime gifts")
+	check(sR, "Quests", "Quests")
+	check(sR, "WinterPresent", "Winter present")
+	check(sR, "Crates", "Open crates I own")
+	check(sR, "LikeReward", "Like reward")
+	check(sR, "Bubble", "Strength bubble")
+	addHeader(sR, "Rebirth")
+	check(sR, "Rebirth", "Rebirth when affordable")
+	addText(sR, "resets cash, Strength, upgrades,")
+	addText(sR, "milk and cheese")
+
+	local _, oL, oR = makePage("CONFIG")
+	addHeader(oL, "Session", true)
+	check(oL, "AntiIdle", "Stop the idle kick")
+	check(oL, "Reload", "Reload after a rejoin")
+	check(oL, "LogToFile", "Log to a file")
+	addHeader(oL, "Config")
+	addButton(oL, "Save", function()
+		saveConfig()
+		uiNotify("saved to " .. CONFIG_FILE)
+	end)
+	addButton(oL, "Load", function()
+		loadConfig()
+		for _, f in ipairs(redraw) do
+			f()
+		end
+		uiNotify("loaded")
+	end)
+	addButton(oL, "Copy log", function()
+		if typeof(setclipboard) == "function" then
+			setclipboard(table.concat(LOGS.lines, "\n"))
+			uiNotify("log copied")
+		else
+			uiNotify("no clipboard here, turn on Log to a file")
+		end
+	end)
+	addButton(oL, "KILL SWITCH", function()
+		if _G.__CheeseHub then
+			_G.__CheeseHub.destroy()
+		end
+	end)
+	addText(oL, "build " .. BUILD .. ", Insert hides the menu")
+	addHeader(oR, "Live checks", true)
+	local proofLines = {}
+	for i, key in ipairs(Proof.order) do
+		proofLines[i] = addText(oR, "")
+		proofLines[i].Size = UDim2.new(1, 0, 0, 16)
+	end
+	addButton(oR, "Try stopped ones again", function()
+		Proof.reset()
+		uiNotify("every check reset")
+	end)
+
+	selectTab("FARM")
+
+	-- drag
+	do
+		local dragging, dragStart, startPos = false, nil, nil
+		bar.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				dragStart = i.Position
+				startPos = win.Position
+			end
+		end)
+		table.insert(connections, UserInputService.InputChanged:Connect(function(i)
+			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				local d = i.Position - dragStart
+				win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end))
+		table.insert(connections, UserInputService.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
+			end
+		end))
+	end
+
+	local collapsed = false
+	minBtn.Activated:Connect(function()
+		collapsed = not collapsed
+		body.Visible = not collapsed
+		win.Size = collapsed and UDim2.fromOffset(640, 38) or UDim2.fromOffset(640, 440)
+	end)
+	closeBtn.Activated:Connect(function()
+		win.Visible = false
+		uiNotify("Insert to reopen")
+	end)
+	table.insert(connections, UserInputService.InputBegan:Connect(function(i, gpe)
+		if not gpe and i.KeyCode == CFG.HideKey then
+			win.Visible = not win.Visible
+		end
+	end))
+
+	task.spawn(function()
+		local colours = { unverified = T.dim, works = Color3.fromRGB(90, 210, 130), off = Color3.fromRGB(240, 90, 90) }
+		while running and gui.Parent do
+			LOGS.toFile = CFG.LogToFile
+			local perMinute = "$" .. short(S.perMinute()) .. " / min"
+			statusLbl.Text = perMinute .. "  ·  " .. tostring(stats.status)
+			taskLine.Text = tostring(stats.status)
+			cashLine.Text = "income: " .. perMinute
+			if S.farm then
+				strengthLine.Text = "strength: " .. short(G.RangeMath.playerStrength(S.farm))
+			end
+			goalLine.Text = S.goal and ("training for: " .. S.goal.rarity .. " at " .. short(S.goal.need)) or "training for: nothing worth it"
+			planLine.Text = stats.plan
+			wheelLine.Text = "batches pressed: " .. stats.wheels
+			haggleLine.Text = string.format("haggles won / lost: %d / %d", stats.haggled, stats.walked)
+			calfLine.Text = "calves home: " .. stats.caught
+			buyLine.Text = "upgrades and lassos: " .. stats.bought
+			for i, key in ipairs(Proof.order) do
+				local row = Proof.row[key]
+				proofLines[i].Text = row.label .. ": " .. row.state
+				proofLines[i].TextColor3 = colours[row.state]
+			end
+			task.wait(0.3)
+		end
+	end)
+
+	return gui
+end
+
+local theGui = buildMenu()
+
+-- ============================ teardown ============================
+_G.__CheeseHub = {
+	destroy = function()
+		running = false
+		for _, c in ipairs(connections) do
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		table.clear(connections)
+		pcall(Move.stop)
+		pcall(function()
+			theGui:Destroy()
+		end)
+		_G.__CheeseHub = nil
+	end,
+	CFG = CFG,
+	Proof = Proof,
+	log = LOGS.lines,
+}
