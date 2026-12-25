@@ -1,4 +1,4 @@
--- Cheese Hub  ·  by 1xjo  ·  b0003
+-- Cheese Hub  ·  by 1xjo  ·  b0004
 -- Auto-farm for "Start A Cheese Farm" (place 91005781561061, XMAS build).
 -- Every number about cows, cheese, prices, reach and timing is read from the game's own modules.
 -- What it sends, taken from the client scripts in the dump:
@@ -20,7 +20,7 @@ local RunService = game:GetService("RunService")
 local PathfindingService = game:GetService("PathfindingService")
 
 local LocalPlayer = Players.LocalPlayer
-local BUILD = "b0003"
+local BUILD = "b0004"
 local PLACE = 91005781561061
 local SOURCE = "https://raw.githubusercontent.com/4joj/Build-A-Ball-v2/main/Cheese-Hub"
 
@@ -55,6 +55,15 @@ local function logLine(...)
 	end
 	if LOGS.toFile and typeof(appendfile) == "function" then
 		pcall(appendfile, LOG_FILE, line .. "\n")
+	end
+end
+
+-- pop-ups: the farm drops them here, the menu shows them
+local Alerts = {}
+local function alert(text, iconKey)
+	table.insert(Alerts, { text = text, icon = iconKey })
+	if #Alerts > 6 then
+		table.remove(Alerts, 1)
 	end
 end
 
@@ -100,7 +109,24 @@ local CFG = {
 	AntiIdle = true,
 	Reload = true,
 	LogToFile = false,
-	HideKey = Enum.KeyCode.Insert,
+	-- menu
+	Skin = "Dairy",
+	MenuScale = 100, -- percent
+	WinW = 680,
+	WinH = 470,
+	WinX = 0, -- offset from the middle of the screen
+	WinY = 0,
+	Mini = true, -- small cow button while the menu is hidden
+	MiniX = 90,
+	MiniY = 90,
+	Tips = true,
+	Alerts = true,
+	CalfTags = false,
+	SaveGpu = false, -- stop drawing the 3D world
+	MenuKey = "RightControl",
+	PauseKey = "F6",
+	KillKey = "None",
+	KeepIds = {}, -- cow id -> true, locked in the herd list
 }
 
 local CONFIG_FILE = "CheeseHub_config.json"
@@ -113,7 +139,7 @@ local function saveConfig()
 	end
 	local out = {}
 	for k, v in pairs(CFG) do
-		out[k] = (typeof(v) == "EnumItem") and v.Name or v
+		out[k] = v
 	end
 	pcall(function()
 		writefile(CONFIG_FILE, HttpService:JSONEncode(out))
@@ -128,11 +154,7 @@ local function loadConfig()
 			return
 		end
 		for k, v in pairs(HttpService:JSONDecode(readfile(CONFIG_FILE))) do
-			if k == "HideKey" then
-				if type(v) == "string" and Enum.KeyCode[v] then
-					CFG.HideKey = Enum.KeyCode[v]
-				end
-			elseif CFG[k] ~= nil and type(CFG[k]) == type(v) then
+			if CFG[k] ~= nil and type(CFG[k]) == type(v) then
 				CFG[k] = v
 			end
 		end
@@ -171,6 +193,7 @@ function Proof.miss(key, why)
 	if row.misses >= 3 and row.state ~= "off" then
 		row.state = "off"
 		row.why = tostring(why)
+		alert(row.label .. " stopped, see CONFIG", "CONFIG")
 		logLine("[OFF]", row.label, "stopped:", row.why, "- check:", row.how)
 	end
 end
@@ -179,6 +202,7 @@ function Proof.kill(key, why)
 	if row.state ~= "off" then
 		row.state = "off"
 		row.why = tostring(why)
+		alert(row.label .. " stopped, see CONFIG", "CONFIG")
 		logLine("[OFF]", row.label, "stopped:", row.why, "- check:", row.how)
 	end
 end
@@ -288,6 +312,11 @@ local S = {
 	shops = nil,
 	income = {}, -- { time, cash gained }
 	since = os.clock(),
+	total = 0, -- cash gained this session
+	minute = 0, -- cash gained in the running minute
+	minuteAt = os.clock(),
+	history = {}, -- cash gained per finished minute, oldest first
+	best = 0,
 	present = 0.6, -- share of time spent in reach of the till
 	batch = 24, -- seconds one pour-to-press trip takes, measured
 	collectGap = 1.5, -- minutes between tank visits, measured
@@ -306,6 +335,7 @@ local S = {
 	mixFrom = nil,
 	collectedAt = nil,
 	trainFrom = nil,
+	leadLabel = nil,
 	shoppedAt = nil,
 	notice = nil, -- last message from the game
 	noticeAt = 0,
@@ -318,7 +348,10 @@ local function onFarm(farm)
 	local before = S.farm
 	S.farm = farm
 	if before and farm.cash > before.cash then
-		table.insert(S.income, { os.clock(), farm.cash - before.cash })
+		local gained = farm.cash - before.cash
+		table.insert(S.income, { os.clock(), gained })
+		S.total = S.total + gained
+		S.minute = S.minute + gained
 	end
 end
 function S.perMinute()
@@ -331,6 +364,24 @@ function S.perMinute()
 		sum = sum + row[2]
 	end
 	return sum / (math.max(60, math.min(600, clock - S.since)) / 60)
+end
+
+function S.roll()
+	while os.clock() - S.minuteAt >= 60 do
+		S.minuteAt = S.minuteAt + 60
+		table.insert(S.history, S.minute)
+		S.best = math.max(S.best, S.minute)
+		S.minute = 0
+		if #S.history > 29 then
+			table.remove(S.history, 1)
+		end
+	end
+end
+function S.reset()
+	S.income, S.history = {}, {}
+	S.since, S.minuteAt = os.clock(), os.clock()
+	S.total, S.minute, S.best = 0, 0, 0
+	stats.caught, stats.wheels, stats.haggled, stats.walked, stats.bought = 0, 0, 0, 0, 0
 end
 
 track(G.Net.event("State").OnClientEvent:Connect(onFarm))
@@ -1017,7 +1068,6 @@ end
 local function haggleRate()
 	return (S.hits + 8) / (S.tries + 9)
 end
-Plan.haggleRate = haggleRate
 
 function Plan.usualOffer()
 	local sum, weight = 0, 0
@@ -1302,6 +1352,9 @@ end
 function Plan.keeps(cow, t, bar)
 	local breed = G.CowMath.breed(cow.breed)
 	if not breed or cow.placed or G.LimitedMath.isLimited(cow) then
+		return true
+	end
+	if CFG.KeepIds[tostring(cow.id)] then
 		return true
 	end
 	if Plan.rank(breed.Rarity) >= Plan.rank(CFG.KeepRarity) then
@@ -1725,6 +1778,9 @@ function Do.lead(wildId)
 	if Mini.home > from then
 		Proof.works("LEAD")
 		stats.caught = stats.caught + 1
+		if S.leadLabel then
+			alert(S.leadLabel .. " is home!", "calves")
+		end
 		quiet("equip", 0.5)
 		return true
 	end
@@ -1748,6 +1804,7 @@ function Do.hunt(top)
 	local model, id = pick.model, pick.id
 	local label = tostring(model:GetAttribute("Rarity")) .. " " .. tostring(model:GetAttribute("Breed"))
 	status("going for a " .. label)
+	S.leadLabel = label
 	logLine("[CALF]", label, "adds about", short(pick.gain), "milk $/min, strength", pick.need)
 	local bonus = math.clamp(tonumber(model:GetAttribute("ReachBonus")) or 0, 0, G.RangeCfg.MaxReachBonus)
 	local reach = G.RangeCfg.Reach + bonus - 5
@@ -1898,6 +1955,7 @@ function Do.buy()
 			Proof.works("LASSO")
 			stats.bought = stats.bought + 1
 			logLine("[BUY]", option.name, "$" .. short(option.price))
+			alert("Bought " .. option.name, "BuyLasso")
 		else
 			Proof.miss("LASSO", answer)
 			quiet("buy", 15)
@@ -1923,6 +1981,7 @@ function Do.buy()
 		if ok then
 			Proof.works("UPGRADE")
 			stats.bought = stats.bought + 1
+			alert("Bought " .. option.name .. " " .. level(option.id), "bought")
 			logLine("[BUY]", option.name, "level", level(option.id), "$" .. short(option.price), string.format("pays back in %.0f min", option.payback))
 		else
 			Proof.miss("UPGRADE", why)
@@ -2070,6 +2129,7 @@ function Do.rebirth()
 	logLine("[REBIRTH]", tostring(answer))
 	if answer == G.RebirthCfg.Codes.Reborn then
 		Proof.works("REBIRTH")
+		alert("Rebirth done!", "Rebirth")
 		S.next, S.grade = nil, nil
 		quiet("shop", 20)
 	else
@@ -2404,6 +2464,28 @@ task.spawn(function()
 		end
 	end
 end)
+-- speaks up once for every guaranteed calf that appears, even while paused
+task.spawn(function()
+	local seen = {}
+	while running do
+		task.wait(2)
+		S.roll()
+		guarded("spawn watch", function()
+			local folder = workspace:FindFirstChild("WildCalves")
+			for _, model in ipairs(folder and folder:GetChildren() or {}) do
+				if model:GetAttribute("Guaranteed") == true and not seen[model] then
+					seen[model] = true
+					alert("A " .. tostring(model:GetAttribute("Rarity")) .. " calf spawned", "goal")
+				end
+			end
+			for model in pairs(seen) do
+				if model.Parent == nil then
+					seen[model] = nil
+				end
+			end
+		end)
+	end
+end)
 task.spawn(function()
 	while running do
 		task.wait(2)
@@ -2438,25 +2520,39 @@ logLine("[SET] Cheese Hub", BUILD, "prompts=" .. (typeof(fireproximityprompt) ==
 -- ============================ menu ============================
 -- Everything cow is drawn with plain frames, so it can't fail to load. The small icons are the game's
 -- own: its Icons module gives the picture ids and ReplicatedStorage.Assets the 3D models.
-local T = {
-	hide = Color3.fromRGB(255, 255, 255),
-	spot = Color3.fromRGB(43, 34, 32),
-	cream = Color3.fromRGB(250, 236, 214),
-	card = Color3.fromRGB(255, 252, 246),
-	line = Color3.fromRGB(231, 210, 178),
-	text = Color3.fromRGB(58, 43, 36),
-	sub = Color3.fromRGB(138, 112, 92),
-	pink = Color3.fromRGB(247, 166, 184),
-	nose = Color3.fromRGB(214, 101, 131),
-	barn = Color3.fromRGB(176, 66, 56),
-	plank = Color3.fromRGB(154, 53, 46),
-	grass = Color3.fromRGB(116, 184, 82),
-	blade = Color3.fromRGB(86, 150, 60),
-	horn = Color3.fromRGB(233, 212, 176),
-	gold = Color3.fromRGB(244, 185, 53),
-	good = Color3.fromRGB(70, 160, 75),
-	bad = Color3.fromRGB(206, 58, 52),
+local SKINS = {
+	{ "Dairy", {} },
+	{ "Strawberry", { hide = { 255, 238, 243 }, spot = { 122, 38, 66 }, cream = { 255, 224, 232 }, line = { 243, 190, 205 }, barn = { 226, 110, 144 }, plank = { 206, 90, 126 }, text = { 92, 32, 52 }, sub = { 158, 96, 118 } } },
+	{ "Highland", { hide = { 236, 178, 108 }, spot = { 104, 52, 26 }, cream = { 243, 222, 186 }, line = { 221, 186, 136 }, barn = { 58, 104, 92 }, plank = { 46, 87, 77 }, text = { 74, 40, 22 }, sub = { 143, 102, 70 } } },
+	{ "Midnight", { hide = { 74, 80, 108 }, spot = { 18, 20, 30 }, cream = { 32, 35, 51 }, card = { 43, 47, 67 }, line = { 78, 84, 112 }, barn = { 52, 40, 74 }, plank = { 43, 32, 62 }, text = { 240, 240, 248 }, sub = { 172, 177, 204 }, grass = { 52, 116, 82 }, blade = { 40, 92, 65 }, good = { 98, 206, 118 }, nose = { 232, 128, 158 } } },
 }
+local BASE = {
+	hide = { 255, 255, 255 }, spot = { 43, 34, 32 }, cream = { 250, 236, 214 }, card = { 255, 252, 246 }, line = { 231, 210, 178 },
+	text = { 58, 43, 36 }, sub = { 138, 112, 92 }, pink = { 247, 166, 184 }, nose = { 214, 101, 131 }, barn = { 176, 66, 56 },
+	plank = { 154, 53, 46 }, grass = { 116, 184, 82 }, blade = { 86, 150, 60 }, horn = { 233, 212, 176 }, gold = { 244, 185, 53 },
+	good = { 70, 160, 75 }, bad = { 206, 58, 52 }, white = { 255, 255, 255 }, ink = { 43, 34, 32 },
+}
+-- filled in by paintSkin
+local T = {
+	BASE = Color3.new(), hide = Color3.new(), spot = Color3.new(), cream = Color3.new(),
+	card = Color3.new(), line = Color3.new(), text = Color3.new(), sub = Color3.new(),
+	pink = Color3.new(), nose = Color3.new(), barn = Color3.new(), plank = Color3.new(),
+	grass = Color3.new(), blade = Color3.new(), horn = Color3.new(), gold = Color3.new(),
+	good = Color3.new(), bad = Color3.new(), white = Color3.new(), ink = Color3.new(),
+}
+local function paintSkin()
+	local own = {}
+	for _, skin in ipairs(SKINS) do
+		if skin[1] == CFG.Skin then
+			own = skin[2]
+		end
+	end
+	for name, colour in pairs(BASE) do
+		colour = own[name] or colour
+		T[name] = Color3.fromRGB(colour[1], colour[2], colour[3])
+	end
+end
+paintSkin()
 local TITLE, BODY, STRONG = Enum.Font.FredokaOne, Enum.Font.GothamMedium, Enum.Font.GothamBold
 
 local function make(class, parent, props)
@@ -2552,6 +2648,9 @@ local ICON = {
 	Quests = { "Icons/Calendar", "📅" }, WinterPresent = { "Icons/Snowflake", "❄️" }, Crates = { "Crate/Calf", "📦" },
 	LikeReward = { "Icons/Like", "👍" }, Bubble = { "Icons/Bolt", "⚡" }, Rebirth = { "Icons/Rebirth", "♻️" },
 	AntiIdle = { "Icons/Afk", "💤" }, Reload = { "Icons/House", "🏠" }, LogToFile = { "Icons/Book", "📖" },
+	Mini = { "Cows/MiniCow", "🐄" }, Tips = { "Icons/Book", "💡" }, Alerts = { "Icons/Bell", "🔔" },
+	CalfTags = { "Icons/Sprout", "🏷️" }, SaveGpu = { "Icons/Bolt", "🔋" }, lock = { "Icons/Lock", "🔒" },
+	clock = { "Icons/Calendar", "⏱️" }, total = { "Icons/Bag", "💰" },
 	money = { "Icons/Coin", "🪙" }, strength = { "Store/Strength1", "💪" }, goal = { "Icons/Star", "⭐" },
 	wheels = { "Icons/Cheese", "🧀" }, haggles = { "Icons/Trade", "🤝" }, calves = { "Cows/MiniCow", "🐄" }, bought = { "Icons/Sign", "🪧" },
 }
@@ -2571,12 +2670,12 @@ local function cowHead(parent)
 	box(head, 34, 9, 24, 13, T.spot, nil, { ZIndex = 7 })
 	local eyes = {}
 	for side = 0, 1 do
-		local eye = box(head, side == 0 and 29 or 53, 28, 11, 13, side == 0 and T.spot or T.hide, nil, { ZIndex = 8 })
+		local eye = box(head, side == 0 and 29 or 53, 28, 11, 13, side == 0 and T.ink or T.white, nil, { ZIndex = 8 })
 		eyes[side + 1] = eye
 		if side == 1 then
-			box(eye, 2, 2, 7, 9, T.spot, nil, { ZIndex = 9 })
+			box(eye, 2, 2, 7, 9, T.ink, nil, { ZIndex = 9 })
 		end
-		box(eye, 6, 2, 4, 4, T.hide, nil, { ZIndex = 10 })
+		box(eye, 6, 2, 4, 4, T.white, nil, { ZIndex = 10 })
 	end
 	local snout = box(head, 12, 48, 68, 34, T.pink, 17, { ZIndex = 9 })
 	stroke(snout, T.spot, 3)
@@ -2608,8 +2707,99 @@ local function walkingCow(parent)
 	return cow, legs, tail
 end
 
+-- one line per control, shown while the mouse rests on it
+local TIPS = {
+	Enabled = "The master switch. Off means nothing is sent at all.",
+	Milk = "Milks what the Milking Machine can't, or every cow if you don't own one.",
+	Collect = "Moves milk from the tank to your bucket.",
+	Mix = "Pours the bucket and taps the needle for a Perfect.",
+	Press = "Squeezes the curd into wheels.",
+	ManagePress = "Keeps the Auto-Press off until you own the Auto-Mixer, so it can't make Bronze.",
+	Till = "Accepts, haggles or declines by what the wheel is worth.",
+	Haggle = "Taps the haggle needle in the green for a better price.",
+	CashierSpecials = "Lets the Cashier answer x3 and x10 customers instead of accepting at once.",
+	Feed = "Feeds the food you carry to the cow that gains most from it.",
+	Catch = "Lassos calves that beat your weakest placed cow.",
+	Guaranteed = "Waits for the timed Legendary, Mythic and Secret spawns.",
+	Train = "Trains Strength while there's nothing better to do.",
+	EquipBest = "Uses the game's EQUIP BEST when a better cow is in the bag.",
+	SellCows = "Sells weak cows from the bag. The rules under Never sell always win.",
+	KeepHuge = "Huge cows are never sold.",
+	KeepMutated = "Cows with a mutation or a star are never sold.",
+	BuyUpgrades = "Buys the upgrade that pays for itself soonest.",
+	BuyLasso = "Buys a lasso when it saves more training time than it costs.",
+	BuyFood = "Goes shopping when food is worth 1.5x its price.",
+	Gifts = "Claims daily and playtime gifts.",
+	Quests = "Claims finished quests and the quest chest.",
+	WinterPresent = "Opens today's winter present.",
+	Crates = "Opens crates you already own.",
+	LikeReward = "Claims the like reward. You have to join the group yourself.",
+	Bubble = "Takes the free strength bubble, never the Robux one.",
+	Rebirth = "Rebirths as soon as you can pay. Resets cash, Strength, upgrades, milk and cheese.",
+	AntiIdle = "Keeps Roblox from kicking you for standing still.",
+	Reload = "Loads the hub again after the game sends you back in.",
+	LogToFile = "Also writes the log to CheeseHub_log.txt.",
+	Mini = "Shows a small cow button while the menu is hidden.",
+	Tips = "These little explanations.",
+	Alerts = "Pop-ups for calves, buys and rare spawns.",
+	CalfTags = "Name tags in the world over calves worth catching and over rare spawns.",
+	SaveGpu = "Stops drawing the 3D world while you're away. The farm keeps going.",
+}
+local PRESETS = {
+	{ "All", { Milk = true, Collect = true, Mix = true, Press = true, Till = true, Haggle = true, Feed = true, Catch = true, Guaranteed = true, Train = true, EquipBest = true, BuyUpgrades = true, BuyLasso = true, BuyFood = true } },
+	{ "Cheese", { Milk = true, Collect = true, Mix = true, Press = true, Till = true, Haggle = true, Feed = true, Catch = false, Guaranteed = false, Train = false, EquipBest = true, BuyUpgrades = true, BuyLasso = false, BuyFood = true } },
+	{ "Calves", { Milk = false, Collect = false, Mix = false, Press = false, Till = false, Haggle = false, Feed = false, Catch = true, Guaranteed = true, Train = true, EquipBest = true, BuyUpgrades = false, BuyLasso = true, BuyFood = false } },
+}
+
+local Menu = { tab = "FARM", links = {}, gui = nil, shown = nil, capture = nil, herdAt = 0, show = nil, pause = nil, open = nil }
+local function link(connection)
+	table.insert(Menu.links, connection)
+	return connection
+end
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+local function isMove(input)
+	return input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch
+end
+-- calls moved(dx, dy) while the handle is dragged, then done(wasATap)
+local function draggable(handle, begin, moved, done)
+	local from
+	local far = 0
+	handle.InputBegan:Connect(function(input)
+		if isPress(input) then
+			from, far = input.Position, 0
+			begin()
+		end
+	end)
+	link(UserInputService.InputChanged:Connect(function(input)
+		if from and isMove(input) then
+			local step_ = input.Position - from
+			far = math.max(far, math.abs(step_.X) + math.abs(step_.Y))
+			moved(step_.X, step_.Y)
+		end
+	end))
+	link(UserInputService.InputEnded:Connect(function(input)
+		if from and isPress(input) then
+			from = nil
+			done(far < 5)
+		end
+	end))
+end
+local function screenSize()
+	local camera = workspace.CurrentCamera
+	return camera and camera.ViewportSize or Vector2.new(1280, 720)
+end
+local function clockText(seconds)
+	seconds = math.max(0, math.floor(seconds))
+	local hours = math.floor(seconds / 3600)
+	local rest = string.format("%02d:%02d", math.floor(seconds / 60) % 60, seconds % 60)
+	return hours > 0 and hours .. ":" .. rest or rest
+end
+
 local function buildMenu()
-	local W, H, TOP, SIDE, FOOT = 680, 470, 58, 138, 42
+	local MINW, MINH, MAXW, MAXH, TOP, SIDE, FOOT = 560, 360, 1100, 760, 58, 138, 42
+	local W, H = math.clamp(CFG.WinW, MINW, MAXW), math.clamp(CFG.WinH, MINH, MAXH)
 	local gui = make("ScreenGui", nil, {
 		Name = "CheeseHub_" .. tostring(math.random(1000, 9999)), ResetOnSpawn = false,
 		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 9999, IgnoreGuiInset = true,
@@ -2620,13 +2810,24 @@ local function buildMenu()
 	if not gui.Parent then
 		gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 	end
+	Menu.gui = gui
 
 	local win = make("Frame", gui, {
-		Size = UDim2.fromOffset(W, H), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = Vector2.new(0.5, 0.5),
-		BackgroundColor3 = T.hide, Active = true,
+		Size = UDim2.fromOffset(W, H), AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = T.hide, Active = true, ZIndex = 2,
 	})
 	corner(win, 18)
 	stroke(win, T.spot, 4)
+	local scale = make("UIScale", win, { Scale = math.clamp(CFG.MenuScale, 50, 160) / 100 })
+	-- the title bar can't leave the screen, whatever the saved spot was
+	local folded = false
+	local function place(x, y)
+		local screen, size = screenSize(), math.clamp(CFG.MenuScale, 50, 160) / 100
+		local spareX = math.max(0, screen.X / 2 + W * size / 2 - 160)
+		CFG.WinX = math.clamp(x, -spareX, spareX)
+		CFG.WinY = math.clamp(y, -screen.Y / 2 + H * size / 2, math.max(0, screen.Y / 2 + H * size / 2 - 70))
+		win.Position = UDim2.new(0.5, CFG.WinX, 0.5, CFG.WinY - (folded and (H - TOP) * size / 2 or 0))
+	end
+	place(CFG.WinX, CFG.WinY)
 
 	-- a CanvasGroup clips to its rounded corners, so the patches can run off the edges like a real hide
 	local art = make("CanvasGroup", win, { Size = UDim2.fromScale(1, 1), BackgroundColor3 = T.hide, BorderSizePixel = 0 })
@@ -2636,12 +2837,15 @@ local function buildMenu()
 	patch(art, 430, 22, 78, 44, 10)
 	patch(art, 548, -30, 92, 60, 6)
 	patch(art, 640, 34, 60, 50)
+	patch(art, 742, -18, 96, 56, -6)
+	patch(art, 868, 20, 84, 48, 8)
+	patch(art, 984, -26, 90, 60)
 
 	local body = make("Frame", art, {
 		Position = UDim2.fromOffset(0, TOP), Size = UDim2.new(1, 0, 1, -TOP), BackgroundColor3 = T.cream, ClipsDescendants = true,
 	})
 	-- milk running down from the hide
-	for i, drop in ipairs({ { 150, 26, 14 }, { 176, 16, 9 }, { 262, 20, 18 }, { 356, 15, 10 }, { 378, 24, 17 }, { 474, 18, 9 }, { 560, 26, 16 }, { 640, 16, 11 } }) do
+	for i, drop in ipairs({ { 150, 26, 14 }, { 176, 16, 9 }, { 262, 20, 18 }, { 356, 15, 10 }, { 378, 24, 17 }, { 474, 18, 9 }, { 560, 26, 16 }, { 640, 16, 11 }, { 724, 24, 16 }, { 812, 17, 10 }, { 836, 26, 18 }, { 930, 18, 12 }, { 1030, 25, 16 } }) do
 		box(body, drop[1], -14, drop[2], 14 + drop[3], T.hide, nil, { ZIndex = i % 2 + 2 })
 	end
 
@@ -2660,18 +2864,19 @@ local function buildMenu()
 		stroke(b, T.spot, 2)
 		return b
 	end
-	local closeButton, minButton = barButton(-44, "X", T.pink), barButton(-82, "-", T.card)
+	local closeButton, minButton, pauseButton = barButton(-44, "X", T.pink), barButton(-82, "-", T.card), barButton(-120, "II", T.grass)
+	closeButton.TextColor3 = T.ink
 
 	-- barn wall with the tabs on it
 	local side = make("Frame", body, { Size = UDim2.new(0, SIDE, 1, 0), BackgroundColor3 = T.barn })
 	for i = 1, 5 do
-		box(side, i * 23, 0, 2, H, T.plank, 0)
+		box(side, i * 23, 0, 2, MAXH, T.plank, 0)
 	end
 	make("Frame", side, { Position = UDim2.new(1, -4, 0, 0), Size = UDim2.new(0, 4, 1, 0), BackgroundColor3 = T.card })
 
 	-- grass along the bottom
 	local grass = make("Frame", body, { Position = UDim2.new(0, 0, 1, -FOOT), Size = UDim2.new(1, 0, 0, FOOT), BackgroundColor3 = T.grass, ZIndex = 3 })
-	for i = 0, 33 do
+	for i = 0, 53 do
 		box(grass, i * 21 + (i * 7) % 11 - 6, -6 - (i * 5) % 6, 5, 16, i % 3 == 0 and T.blade or T.grass, nil, { Rotation = (i % 2 == 0 and 14 or -14), ZIndex = 3 })
 	end
 	-- opaque, so the walking cow passes behind the words
@@ -2714,9 +2919,36 @@ local function buildMenu()
 			TextTruncate = Enum.TextTruncate.AtEnd,
 		})
 	end
+	local tip = label(gui, "", 12, T.ink, BODY, {
+		BackgroundTransparency = 0, BackgroundColor3 = T.white, Size = UDim2.fromOffset(230, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		TextWrapped = true, Visible = false, ZIndex = 60,
+	})
+	corner(tip, 8)
+	stroke(tip, T.ink, 2)
+	make("UIPadding", tip, { PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9), PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) })
+	local function explain(row, key)
+		if not TIPS[key] then
+			return
+		end
+		row.MouseEnter:Connect(function()
+			if CFG.Tips then
+				local at, screen = UserInputService:GetMouseLocation(), screenSize()
+				tip.Text = TIPS[key]
+				tip.Position = UDim2.fromOffset(math.min(at.X + 18, screen.X - 244), math.min(at.Y + 14, screen.Y - 84))
+				tip.Visible = true
+				tip:SetAttribute("For", key)
+			end
+		end)
+		row.MouseLeave:Connect(function()
+			if tip:GetAttribute("For") == key then
+				tip.Visible = false
+			end
+		end)
+	end
 	-- a switch whose knob turns into a cow's nose when it's on
-	local function check(column, key, text)
+	local function check(column, key, text, changed)
 		local row = rowOf(column, 30, "TextButton")
+		explain(row, key)
 		row.Text = ""
 		row.AutoButtonColor = false
 		icon(row, ICON[key][1], ICON[key][2], 0, 3, 24, 3)
@@ -2724,13 +2956,13 @@ local function buildMenu()
 		local groove = make("Frame", row, { Position = UDim2.new(1, -42, 0, 5), Size = UDim2.fromOffset(40, 20), BackgroundColor3 = T.line, ZIndex = 3 })
 		corner(groove)
 		stroke(groove, T.spot, 2)
-		local knob = box(groove, 1, 1, 22, 18, T.hide, nil, { ZIndex = 4 })
+		local knob = box(groove, 1, 1, 22, 18, T.white, nil, { ZIndex = 4 })
 		stroke(knob, T.spot, 2)
 		local nostrils = { box(knob, 6, 6, 3, 6, T.nose, nil, { ZIndex = 5 }), box(knob, 13, 6, 3, 6, T.nose, nil, { ZIndex = 5 }) }
 		local function render(slide)
 			local on = CFG[key] == true
 			groove.BackgroundColor3 = on and T.grass or T.line
-			knob.BackgroundColor3 = on and T.pink or T.hide
+			knob.BackgroundColor3 = on and T.pink or T.white
 			name.TextColor3 = on and T.text or T.sub
 			nostrils[1].Visible, nostrils[2].Visible = on, on
 			local to = UDim2.fromOffset(on and 17 or 1, 1)
@@ -2751,18 +2983,21 @@ local function buildMenu()
 				Proof.reset(key)
 			end
 			render(true)
+			if changed then
+				changed(CFG[key])
+			end
 			saveConfig()
 		end)
 	end
 	-- a slider filled with milk
-	local function addSlider(column, key, text, low, high, step_, suffix)
+	local function addSlider(column, key, text, low, high, step_, suffix, changed)
 		local row = rowOf(column, 44)
 		label(row, text, 13, T.text, BODY, { Size = UDim2.new(1, -70, 0, 20), ZIndex = 3 })
 		local value = label(row, "", 13, T.nose, STRONG, { Position = UDim2.new(1, -70, 0, 0), Size = UDim2.fromOffset(68, 20), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 3 })
 		local trough = make("Frame", row, { Position = UDim2.fromOffset(2, 25), Size = UDim2.new(1, -4, 0, 12), BackgroundColor3 = T.line, ZIndex = 3, Active = true })
 		corner(trough)
 		stroke(trough, T.spot, 2)
-		local milk = make("Frame", trough, { Size = UDim2.fromScale(0, 1), BackgroundColor3 = T.hide, ZIndex = 4 })
+		local milk = make("Frame", trough, { Size = UDim2.fromScale(0, 1), BackgroundColor3 = T.white, ZIndex = 4 })
 		corner(milk)
 		local knob = make("Frame", trough, { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(24, 18), BackgroundColor3 = T.pink, ZIndex = 5 })
 		corner(knob)
@@ -2781,28 +3016,25 @@ local function buildMenu()
 		table.insert(redraw, function()
 			apply(CFG[key])
 		end)
-		local dragging = false
 		local function follow(x)
 			apply(low + math.clamp((x - trough.AbsolutePosition.X) / math.max(1, trough.AbsoluteSize.X), 0, 1) * (high - low))
 		end
+		local grabbed = 0
 		trough.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				dragging = true
-				follow(input.Position.X)
+			if isPress(input) then
+				grabbed = input.Position.X
+				follow(grabbed)
 			end
 		end)
-		track(UserInputService.InputChanged:Connect(function(input)
-			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-				follow(input.Position.X)
+		draggable(trough, function() end, function(dx)
+			follow(grabbed + dx)
+		end, function()
+			logLine("[SET]", key, "=", tostring(CFG[key]))
+			if changed then
+				changed()
 			end
-		end))
-		track(UserInputService.InputEnded:Connect(function(input)
-			if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
-				dragging = false
-				logLine("[SET]", key, "=", tostring(CFG[key]))
-				saveConfig()
-			end
-		end))
+			saveConfig()
+		end)
 	end
 	local function addButton(column, text, colour, textColour, onClick)
 		local row = rowOf(column, 36)
@@ -2856,6 +3088,83 @@ local function buildMenu()
 		end)
 	end
 
+	local function repaint()
+		for _, f in ipairs(redraw) do
+			f()
+		end
+	end
+	local function addPresets(column)
+		local row = rowOf(column, 32)
+		for i, preset in ipairs(PRESETS) do
+			local b = make("TextButton", row, {
+				Position = UDim2.new((i - 1) / 3, 2, 0, 3), Size = UDim2.new(1 / 3, -4, 0, 25), BackgroundColor3 = T.cream, Font = TITLE,
+				TextSize = 12, TextColor3 = T.text, Text = preset[1], ZIndex = 3,
+			})
+			corner(b, 9)
+			stroke(b, T.spot, 2)
+			b.Activated:Connect(function()
+				for key, value in pairs(preset[2]) do
+					CFG[key] = value
+					if value then
+						Proof.reset(key)
+					end
+				end
+				logLine("[SET] preset", preset[1])
+				repaint()
+				saveConfig()
+				alert("Preset: " .. preset[1], "Enabled")
+			end)
+		end
+	end
+	-- click, then press the new key; Backspace clears it
+	local function addKey(column, key, text)
+		local row = rowOf(column, 32)
+		label(row, text, 13, T.text, BODY, { Size = UDim2.new(1, -112, 1, 0), ZIndex = 3, TextTruncate = Enum.TextTruncate.AtEnd })
+		local b = make("TextButton", row, {
+			Position = UDim2.new(1, -108, 0, 3), Size = UDim2.fromOffset(106, 25), BackgroundColor3 = T.cream, Font = STRONG,
+			TextSize = 11, TextColor3 = T.text, ZIndex = 3,
+		})
+		corner(b, 8)
+		stroke(b, T.spot, 2)
+		local function render()
+			b.Text = CFG[key]
+			b.BackgroundColor3 = T.cream
+		end
+		render()
+		table.insert(redraw, render)
+		b.Activated:Connect(function()
+			b.Text = "press a key"
+			b.BackgroundColor3 = T.pink
+			Menu.capture = function(name)
+				-- one key does one thing
+				for _, other in ipairs({ "MenuKey", "PauseKey", "KillKey" }) do
+					if other ~= key and CFG[other] == name then
+						CFG[other] = "None"
+					end
+				end
+				CFG[key] = name
+				logLine("[SET]", key, "=", name)
+				repaint()
+				saveConfig()
+			end
+		end)
+	end
+	-- money per minute as glasses of milk, newest on the right
+	local bars = {}
+	local function addGraph(column)
+		local row = rowOf(column, 74)
+		local shelf = make("Frame", row, { Position = UDim2.fromOffset(2, 2), Size = UDim2.new(1, -4, 0, 68), BackgroundColor3 = T.line, ClipsDescendants = true, ZIndex = 3 })
+		corner(shelf, 8)
+		stroke(shelf, T.spot, 2)
+		for i = 1, 30 do
+			bars[i] = make("Frame", shelf, {
+				AnchorPoint = Vector2.new(0, 1), Position = UDim2.new((i - 1) / 30, 1, 1, 0), Size = UDim2.new(1 / 30, -2, 0, 0),
+				BackgroundColor3 = i == 30 and T.pink or T.white, ZIndex = 4,
+			})
+			corner(bars[i], 3)
+		end
+	end
+
 	-- ---- pages ----
 	local pages, tabs = {}, {}
 	local function makePage(name)
@@ -2878,6 +3187,8 @@ local function buildMenu()
 		return columns[1], columns[2]
 	end
 	local function selectTab(name)
+		Menu.tab = name
+		tip.Visible = false
 		for key, page in pairs(pages) do
 			page.Visible = key == name
 		end
@@ -2886,7 +3197,7 @@ local function buildMenu()
 			tab.button.BackgroundTransparency = on and 0 or 1
 			tab.rim.Enabled = on
 			tab.spot.Visible = on
-			tab.name.TextColor3 = on and T.text or T.hide
+			tab.name.TextColor3 = on and T.text or T.white
 		end
 	end
 	for i, name in ipairs({ "FARM", "CALVES", "SHOP", "CONFIG" }) do
@@ -2901,25 +3212,16 @@ local function buildMenu()
 		icon(button, ICON[name][1], ICON[name][2], 6, 6, 30, 4)
 		tabs[name] = {
 			button = button, rim = stroke(button, T.spot, 2), spot = spot,
-			name = label(button, name, 14, T.hide, TITLE, { Position = UDim2.fromOffset(42, 0), Size = UDim2.new(1, -44, 1, 0), ZIndex = 5 }),
+			name = label(button, name, 14, T.white, TITLE, { Position = UDim2.fromOffset(42, 0), Size = UDim2.new(1, -44, 1, 0), ZIndex = 5 }),
 		}
 		button.Activated:Connect(function()
 			selectTab(name)
 		end)
 	end
 
-	local function notify(text)
-		local bell = make("Frame", win, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 40, 0, TOP + 8), Size = UDim2.fromOffset(300, 34), BackgroundColor3 = T.gold, ZIndex = 20 })
-		corner(bell, 12)
-		stroke(bell, T.spot, 2)
-		label(bell, "🔔  " .. text, 13, T.text, STRONG, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 21 })
-		task.delay(2.4, function()
-			bell:Destroy()
-		end)
-	end
-
 	local L, R = makePage("FARM")
 	check(L, "Enabled", "Run the farm")
+	addPresets(L)
 	addHeader(L, "Cheese")
 	check(L, "Milk", "Hand-milk cows")
 	check(L, "Collect", "Collect the tank")
@@ -2943,13 +3245,26 @@ local function buildMenu()
 	addHeader(R, "Next buy")
 	live.plan = addText(R, "", 36)
 	live.plan.TextWrapped = true
+	addHeader(R, "Milk money")
+	addGraph(R)
+	live.best = addText(R, "", 18)
 	addHeader(R, "This session")
+	live.clock = addText(R, "", 22, "clock")
+	live.total = addText(R, "", 22, "total")
 	live.wheels = addText(R, "", 22, "wheels")
 	live.haggles = addText(R, "", 22, "haggles")
 	live.calves = addText(R, "", 22, "calves")
 	live.bought = addText(R, "", 22, "bought")
+	addButton(R, "Start counting again", T.cream, T.text, function()
+		S.reset()
+	end)
 
 	L, R = makePage("CALVES")
+	addHeader(L, "Rare spawns")
+	local timers = {}
+	for i, row in ipairs(G.RangeCfg.Guaranteed) do
+		timers[i] = { rarity = row.Rarity, text = addText(L, "", 22, "goal") }
+	end
 	addHeader(L, "Catching")
 	check(L, "Catch", "Catch better calves")
 	check(L, "Guaranteed", "Guaranteed spawns")
@@ -2957,6 +3272,7 @@ local function buildMenu()
 	check(L, "EquipBest", "Keep best cows out")
 	addSlider(L, "MinGain", "Must be better by", 0, 100, 1, "%")
 	addRarity(L, "CatchFrom", "Catch from")
+	check(L, "CalfTags", "Name tags on calves")
 	addHeader(R, "Sell stored cows")
 	check(R, "SellCows", "Sell when bag is full")
 	addHeader(R, "Never sell")
@@ -2965,6 +3281,71 @@ local function buildMenu()
 	check(R, "KeepMutated", "Mutated or starred")
 	addBox(R, "KeepList", "These breeds", "Panda, Bee Cow")
 	addText(R, "placed and limited cows stay")
+	addHeader(R, "My herd")
+	live.herd = addText(R, "", 18)
+	addText(R, "tap a cow to lock it: never sold", 18)
+	local herd, barnyard = {}, R
+	local function herdRow(i)
+		local row = rowOf(barnyard, 36, "TextButton")
+		row.Text = ""
+		row.AutoButtonColor = false
+		local plate_ = make("Frame", row, { Position = UDim2.fromOffset(2, 2), Size = UDim2.new(1, -4, 1, -5), BackgroundColor3 = T.cream, ZIndex = 3 })
+		corner(plate_, 9)
+		local rim = stroke(plate_, T.line, 1)
+		local line = {
+			row = row, plate = plate_, rim = rim, id = nil, breed = nil, picture = nil,
+			name = label(plate_, "", 12, T.text, STRONG, { Position = UDim2.fromOffset(36, 1), Size = UDim2.new(1, -66, 0, 16), ZIndex = 4, TextTruncate = Enum.TextTruncate.AtEnd }),
+			info = label(plate_, "", 11, T.sub, BODY, { Position = UDim2.fromOffset(36, 15), Size = UDim2.new(1, -66, 0, 14), ZIndex = 4, TextTruncate = Enum.TextTruncate.AtEnd }),
+			lock = icon(plate_, ICON.lock[1], ICON.lock[2], 0, 5, 20, 4),
+		}
+		line.lock.Position = UDim2.new(1, -26, 0, 5)
+		row.Activated:Connect(function()
+			if line.id then
+				CFG.KeepIds[line.id] = not CFG.KeepIds[line.id] or nil
+				line.lock.Visible = CFG.KeepIds[line.id] == true
+				saveConfig()
+			end
+		end)
+		herd[i] = line
+		return line
+	end
+	local function drawHerd()
+		local farm, t = S.farm, now()
+		local out, bagged = 0, 0
+		local list = G.BagMath.ranked(farm.cows, t)
+		for i, cow in ipairs(list) do
+			if cow.placed then
+				out = out + 1
+			else
+				bagged = bagged + 1
+			end
+			local breed = G.CowMath.breed(cow.breed)
+			if i <= 60 and breed then
+				local line = herd[i] or herdRow(i)
+				line.row.Visible = true
+				line.id = tostring(cow.id)
+				if line.breed ~= cow.breed then
+					line.breed = cow.breed
+					if line.picture then
+						line.picture:Destroy()
+					end
+					line.picture = icon(line.plate, "Cows/" .. cow.breed, "🐄", 4, 1, 28, 4)
+				end
+				local muts = G.CowMath.plain(cow.muts)
+				line.name.Text = (cow.huge and "HUGE " or "") .. (#muts > 0 and table.concat(muts, " ") .. " " or "") .. breed.Name
+				local grown = G.CowMath.isGrown(cow, t)
+				line.info.Text = string.format("%s  ·  $%s/min  ·  %s", grown and string.format("%.0f kg", cow.kg) or "growing",
+					short(G.BagMath.hourly(cow, t, farm.cows) / 60), cow.placed and "out" or "in the bag")
+				line.rim.Color = G.CowsCfg.Rarities[breed.Rarity] and G.CowsCfg.Rarities[breed.Rarity].Color or T.line
+				line.lock.Visible = CFG.KeepIds[line.id] == true
+			end
+		end
+		for i = #list + 1, #herd do
+			herd[i].row.Visible = false
+			herd[i].id = nil
+		end
+		live.herd.Text = string.format("%d out, %d in the bag, best first", out, bagged)
+	end
 
 	L, R = makePage("SHOP")
 	addHeader(L, "Spend cash")
@@ -2986,36 +3367,65 @@ local function buildMenu()
 	check(R, "Bubble", "Strength bubble")
 
 	L, R = makePage("CONFIG")
+	addHeader(L, "Keys")
+	addKey(L, "MenuKey", "Hide the menu")
+	addKey(L, "PauseKey", "Pause the farm")
+	addKey(L, "KillKey", "Kill switch")
+	addText(L, "Insert always works, Backspace clears", 18)
+	addHeader(L, "Menu")
+	addSlider(L, "MenuScale", "Size", 50, 160, 5, "%", function()
+		TweenService:Create(scale, TweenInfo.new(0.2), { Scale = CFG.MenuScale / 100 }):Play()
+		place(CFG.WinX, CFG.WinY)
+	end)
+	local skinButton
+	skinButton = addButton(L, "Hide: " .. CFG.Skin, T.cream, T.text, function()
+		local at = 0
+		for i, skin in ipairs(SKINS) do
+			if skin[1] == CFG.Skin then
+				at = i
+			end
+		end
+		CFG.Skin = SKINS[at % #SKINS + 1][1]
+		logLine("[SET] Skin =", CFG.Skin)
+		saveConfig()
+		task.defer(Menu.open)
+	end)
+	addButton(L, "Put it back in the middle", T.cream, T.text, function()
+		CFG.WinX, CFG.WinY, CFG.WinW, CFG.WinH, CFG.MenuScale = 0, 0, 680, 470, 100
+		saveConfig()
+		task.defer(Menu.open)
+	end)
+	check(L, "Mini", "Cow button when hidden")
+	check(L, "Tips", "Tips on hover")
+	check(L, "Alerts", "Pop-ups")
 	addHeader(L, "Session")
+	check(L, "SaveGpu", "Stop drawing the world")
 	check(L, "AntiIdle", "Stop the idle kick")
 	check(L, "Reload", "Reload after rejoin")
 	check(L, "LogToFile", "Log to a file")
 	addHeader(L, "Config")
-	addButton(L, "Save", T.grass, T.hide, function()
+	addButton(L, "Save", T.grass, T.white, function()
 		saveConfig()
-		notify("saved")
+		alert("Settings saved", "LogToFile")
 	end)
 	addButton(L, "Load", T.cream, T.text, function()
 		loadConfig()
-		for _, f in ipairs(redraw) do
-			f()
-		end
-		notify("loaded")
+		alert("Settings loaded", "LogToFile")
+		task.defer(Menu.open)
 	end)
 	addButton(L, "Copy log", T.cream, T.text, function()
 		if typeof(setclipboard) == "function" then
 			setclipboard(table.concat(LOGS.lines, "\n"))
-			notify("log copied")
+			alert("Log copied", "LogToFile")
 		else
-			notify("no clipboard: use Log to a file")
+			alert("No clipboard here, use Log to a file", "LogToFile")
 		end
 	end)
-	addButton(L, "KILL SWITCH", T.bad, T.hide, function()
+	addButton(L, "KILL SWITCH", T.bad, T.white, function()
 		if _G.__CheeseHub then
 			_G.__CheeseHub.destroy()
 		end
 	end)
-	addText(L, "Insert hides the menu")
 	addHeader(R, "Live checks")
 	local checks = {}
 	for i, key in ipairs(Proof.order) do
@@ -3025,60 +3435,184 @@ local function buildMenu()
 			text = label(row, "", 12, T.sub, BODY, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -18, 1, 0), ZIndex = 3 }),
 		}
 	end
-	addButton(R, "Try stopped ones again", T.gold, T.text, function()
+	addButton(R, "Try stopped ones again", T.gold, T.ink, function()
 		Proof.reset()
-		notify("every check reset")
+		alert("Every check reset", "CONFIG")
 	end)
-	selectTab("FARM")
+	selectTab(Menu.tab)
 
 	-- ---- window ----
 	do
-		local dragging, from, start = false, nil, nil
-		bar.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				dragging, from, start = true, input.Position, win.Position
-			end
-		end)
-		track(UserInputService.InputChanged:Connect(function(input)
-			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-				local moved = input.Position - from
-				win.Position = UDim2.new(start.X.Scale, start.X.Offset + moved.X, start.Y.Scale, start.Y.Offset + moved.Y)
-			end
-		end))
-		track(UserInputService.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				dragging = false
-			end
-		end))
+		local x, y = 0, 0
+		draggable(bar, function()
+			x, y = CFG.WinX, CFG.WinY
+		end, function(dx, dy)
+			place(x + dx, y + dy)
+		end, saveConfig)
 	end
-	local folded = false
+	local function fit()
+		win.Size = UDim2.fromOffset(W, folded and TOP or H)
+	end
+	-- the stripes in the corner resizes; the top left corner stays where it is
+	local grip = make("TextButton", win, {
+		AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -5, 1, -5), Size = UDim2.fromOffset(32, 32), BackgroundTransparency = 1,
+		Text = "", AutoButtonColor = false, ZIndex = 9,
+	})
+	for i = 1, 3 do
+		make("Frame", grip, {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -4 - i * 4, 1, -4 - i * 4), Size = UDim2.fromOffset(i * 9 - 2, 4),
+			Rotation = -45, BackgroundColor3 = T.white, ZIndex = 9,
+		})
+	end
+	do
+		local w, h, x, y = 0, 0, 0, 0
+		draggable(grip, function()
+			w, h, x, y = W, H, CFG.WinX, CFG.WinY
+		end, function(dx, dy)
+			local size = scale.Scale
+			W, H = math.clamp(math.floor(w + dx / size), MINW, MAXW), math.clamp(math.floor(h + dy / size), MINH, MAXH)
+			CFG.WinW, CFG.WinH = W, H
+			fit()
+			place(x + (W - w) * size / 2, y + (H - h) * size / 2)
+		end, saveConfig)
+	end
 	minButton.Activated:Connect(function()
 		folded = not folded
 		body.Visible = not folded
-		win.Size = UDim2.fromOffset(W, folded and TOP or H)
+		grip.Visible = not folded
+		minButton.Text = folded and "+" or "-"
+		fit()
+		place(CFG.WinX, CFG.WinY)
 	end)
-	closeButton.Activated:Connect(function()
-		win.Visible = false
-		logLine("[SET] menu hidden, Insert brings it back")
+	pauseButton.Activated:Connect(function()
+		Menu.pause()
 	end)
-	track(UserInputService.InputBegan:Connect(function(input, typed)
-		if not typed and input.KeyCode == CFG.HideKey then
-			win.Visible = not win.Visible
+	table.insert(redraw, function()
+		pauseButton.Text = CFG.Enabled and "II" or ">"
+		pauseButton.BackgroundColor3 = CFG.Enabled and T.grass or T.gold
+	end)
+
+	-- ---- the small cow that stays when the menu is hidden ----
+	local mini = make("Frame", gui, { Size = UDim2.fromOffset(150, 44), AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = T.card, Active = true, Visible = false, ZIndex = 3 })
+	corner(mini, 16)
+	stroke(mini, T.spot, 3)
+	local miniCow = make("Frame", mini, { Position = UDim2.fromOffset(4, 22), Size = UDim2.fromOffset(1, 1), BackgroundTransparency = 1, ZIndex = 5 })
+	make("UIScale", miniCow, { Scale = 0.5 })
+	cowHead(miniCow)
+	local miniText = label(mini, "", 12, T.text, STRONG, { Position = UDim2.fromOffset(58, 0), Size = UDim2.new(1, -62, 1, 0), ZIndex = 5, TextTruncate = Enum.TextTruncate.AtEnd })
+	local function placeMini(x, y)
+		local screen = screenSize()
+		CFG.MiniX, CFG.MiniY = math.clamp(x, 78, math.max(78, screen.X - 78)), math.clamp(y, 40, math.max(40, screen.Y - 26))
+		mini.Position = UDim2.fromOffset(CFG.MiniX, CFG.MiniY)
+	end
+	placeMini(CFG.MiniX, CFG.MiniY)
+
+	local turn = 0
+	function Menu.show(on)
+		turn = turn + 1
+		local mine = turn
+		Menu.shown = on
+		tip.Visible = false
+		mini.Visible = not on and CFG.Mini
+		if on then
+			win.Visible = true
+			scale.Scale = CFG.MenuScale / 100 * 0.7
+			TweenService:Create(scale, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = CFG.MenuScale / 100 }):Play()
+		else
+			TweenService:Create(scale, TweenInfo.new(0.12), { Scale = CFG.MenuScale / 100 * 0.6 }):Play()
+			task.delay(0.12, function()
+				if turn == mine then
+					win.Visible = false
+				end
+			end)
 		end
-	end))
+	end
+	function Menu.pause()
+		CFG.Enabled = not CFG.Enabled
+		logLine("[SET] Enabled =", tostring(CFG.Enabled))
+		alert(CFG.Enabled and "Farm running" or "Farm paused", "Enabled")
+		repaint()
+		saveConfig()
+	end
+	repaint()
+	do
+		local x, y = 0, 0
+		draggable(mini, function()
+			x, y = CFG.MiniX, CFG.MiniY
+		end, function(dx, dy)
+			placeMini(x + dx, y + dy)
+		end, function(tapped)
+			if tapped then
+				Menu.show(true)
+			else
+				saveConfig()
+			end
+		end)
+	end
+	closeButton.Activated:Connect(function()
+		Menu.show(false)
+		if not CFG.Mini then
+			alert((CFG.MenuKey == "None" and "Insert" or CFG.MenuKey) .. " brings the menu back", "Enabled")
+		end
+	end)
+
+	-- ---- pop-ups ----
+	local toasts = make("Frame", gui, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 14), Size = UDim2.fromOffset(300, 200), BackgroundTransparency = 1, ZIndex = 40 })
+	make("UIListLayout", toasts, { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6), HorizontalAlignment = Enum.HorizontalAlignment.Center })
+	local popped, onScreen = 0, 0
+	local function pop(entry)
+		popped, onScreen = popped + 1, onScreen + 1
+		local bell = make("Frame", toasts, { Size = UDim2.fromOffset(300, 36), BackgroundColor3 = T.gold, LayoutOrder = popped, ZIndex = 40 })
+		corner(bell, 12)
+		stroke(bell, T.ink, 2)
+		local art_ = ICON[entry.icon] or ICON.Alerts
+		icon(bell, art_[1], art_[2], 8, 5, 26, 41)
+		label(bell, entry.text, 13, T.ink, STRONG, { Position = UDim2.fromOffset(42, 0), Size = UDim2.new(1, -52, 1, 0), ZIndex = 41, TextTruncate = Enum.TextTruncate.AtEnd })
+		task.delay(3.2, function()
+			onScreen = onScreen - 1
+			bell:Destroy()
+		end)
+	end
 
 	-- ---- live numbers ----
 	task.spawn(function()
 		local colours = { unverified = T.sub, works = T.good, off = T.bad }
-		while running and gui.Parent do
+		while running and Menu.gui == gui do
 			LOGS.toFile = CFG.LogToFile
+			while Alerts[1] and onScreen < 3 do
+				local entry = table.remove(Alerts, 1)
+				if CFG.Alerts then
+					pop(entry)
+				end
+			end
 			local perMinute = "$" .. short(S.perMinute()) .. " / min"
+			miniText.Text = CFG.Enabled and "$" .. short(S.perMinute()) .. "/m" or "paused"
 			statusLabel.Text = perMinute .. "  ·  " .. tostring(stats.status)
 			live.task.Text = tostring(stats.status)
 			live.cash.Text = perMinute
 			live.strength.Text = S.farm and short(G.RangeMath.playerStrength(S.farm)) .. " Strength" or "waiting"
 			live.goal.Text = S.goal and ("next: " .. S.goal.rarity .. " at " .. short(S.goal.need)) or "next: nothing worth it"
 			live.plan.Text = stats.plan
+			live.clock.Text = clockText(os.clock() - S.since) .. " on the farm"
+			live.total.Text = "earned: $" .. short(S.total)
+			live.best.Text = "best minute: $" .. short(math.max(S.best, S.minute))
+			local tallest = math.max(1, S.best, S.minute)
+			for i, bar_ in ipairs(bars) do
+				local value = i == 30 and S.minute or S.history[#S.history - (29 - i)] or 0
+				bar_.Size = UDim2.new(1 / 30, -2, value / tallest * 0.92, 0)
+			end
+			for _, timer in ipairs(timers) do
+				local at = tonumber(workspace:GetAttribute(G.CountdownMath.attribute(timer.rarity)))
+				local strong = S.farm and G.RangeMath.playerStrength(S.farm) >= G.RangeMath.need(timer.rarity)
+				timer.text.Text = timer.rarity .. " in " .. (at and clockText(at - now()) or "?") .. (strong and "" or "  ·  can't hold it yet")
+			end
+			if Menu.shown and Menu.tab == "CALVES" and S.farm and os.clock() >= (Menu.herdAt or 0) then
+				Menu.herdAt = os.clock() + 2
+				local ok, err = pcall(drawHerd)
+				if not ok then
+					logLine("[ERR] herd", tostring(err))
+				end
+			end
 			live.wheels.Text = "batches pressed: " .. stats.wheels
 			live.haggles.Text = string.format("haggles won / lost: %d / %d", stats.haggled, stats.walked)
 			live.calves.Text = "calves home: " .. stats.caught
@@ -3095,9 +3629,9 @@ local function buildMenu()
 	-- the cows: one blinks, one takes a walk. Nothing moves while the menu is hidden.
 	task.spawn(function()
 		local clock, x = 0, W * 0.6
-		while running and gui.Parent do
+		while running and Menu.gui == gui do
 			local passed = task.wait(0.05)
-			if win.Visible then
+			if Menu.shown then
 				clock = clock + passed
 				local shut = not CFG.Enabled or clock % 4 < 0.14
 				for _, eye in ipairs(eyes) do
@@ -3126,10 +3660,129 @@ local function buildMenu()
 		end
 	end)
 
+	Menu.show(Menu.shown ~= false)
 	return gui
 end
 
-local theGui = buildMenu()
+-- builds the menu, or rebuilds it after a new skin or a config load
+function Menu.open()
+	for _, c in ipairs(Menu.links) do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	Menu.links = {}
+	Menu.capture = nil
+	Menu.herdAt = 0
+	if Menu.gui then
+		pcall(function()
+			Menu.gui:Destroy()
+		end)
+	end
+	paintSkin()
+	buildMenu()
+end
+Menu.open()
+
+track(UserInputService.InputBegan:Connect(function(input, typed)
+	if input.UserInputType ~= Enum.UserInputType.Keyboard then
+		return
+	end
+	local name = input.KeyCode.Name
+	if Menu.capture then
+		local set = Menu.capture
+		Menu.capture = nil
+		set(name == "Backspace" and "None" or name)
+		return
+	end
+	if UserInputService:GetFocusedTextBox() ~= nil then
+		return
+	end
+	-- the menu key works even if the game listens to it too
+	if name == CFG.MenuKey or name == "Insert" then
+		Menu.show(not Menu.shown)
+	elseif typed then
+		return
+	elseif name == CFG.PauseKey then
+		Menu.pause()
+	elseif name == CFG.KillKey and _G.__CheeseHub then
+		_G.__CheeseHub.destroy()
+	end
+end))
+
+-- ============================ world ============================
+-- name tags over calves, and the power saver
+local Tags = { row = {}, holder = nil, dark = false }
+local function drawing(on)
+	if Tags.dark == on then
+		Tags.dark = not on
+		pcall(RunService.Set3dRenderingEnabled, RunService, on)
+	end
+end
+local function clearTags()
+	for model, tag in pairs(Tags.row) do
+		pcall(tag.gui.Destroy, tag.gui)
+		Tags.row[model] = nil
+	end
+end
+local function drawTags()
+	local folder = workspace:FindFirstChild("WildCalves")
+	local root = rootPart()
+	if not (CFG.CalfTags and S.farm and folder and root) then
+		clearTags()
+		return
+	end
+	local t = now()
+	local bar, strength = Plan.bar(t), G.RangeMath.playerStrength(S.farm)
+	local wanted = {}
+	for _, model in ipairs(folder:GetChildren()) do
+		local need = tonumber(model:GetAttribute("Strength"))
+		local part = model:FindFirstChild("Root") or model:FindFirstChild("PromptPart")
+		if need and part and model:GetAttribute("LedBy") == nil then
+			local gain = Plan.gain(Plan.cowValue(Plan.wildCow(model), t), bar)
+			local can = G.RangeMath.canHold(strength, need)
+			if gain > 0 and can or model:GetAttribute("Guaranteed") == true then
+				table.insert(wanted, { model = model, part = part, gain = gain, can = can, need = need, rare = model:GetAttribute("Guaranteed") == true })
+			end
+		end
+	end
+	table.sort(wanted, function(a, b)
+		if a.rare ~= b.rare then
+			return a.rare
+		end
+		return a.gain > b.gain
+	end)
+	local keep = {}
+	for i = 1, math.min(#wanted, 12) do
+		local want = wanted[i]
+		local tag = Tags.row[want.model]
+		if not tag then
+			local board = make("BillboardGui", Tags.holder, { Adornee = want.part, AlwaysOnTop = true, Size = UDim2.fromOffset(170, 38), StudsOffset = Vector3.new(0, 5, 0), LightInfluence = 0, ResetOnSpawn = false })
+			tag = { gui = board, text = label(board, "", 13, T.white, STRONG, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center }) }
+			make("UIStroke", tag.text, { Color = Color3.fromRGB(43, 34, 32), Thickness = 2 })
+			Tags.row[want.model] = tag
+		end
+		keep[want.model] = true
+		local breed = G.CowMath.breed(want.model:GetAttribute("Breed"))
+		local second = want.can and "+" .. short(want.gain) .. " milk $/min" or "needs " .. short(want.need / G.RangeCfg.HoldShare) .. " Strength"
+		tag.text.Text = string.format("%s %s\n%s  ·  %d studs", tostring(want.model:GetAttribute("Rarity")), breed and breed.Name or "calf", second, math.floor(flat(root.Position, want.model:GetPivot().Position)))
+		tag.text.TextColor3 = want.can and Color3.fromRGB(170, 255, 160) or Color3.fromRGB(255, 160, 150)
+	end
+	for model, tag in pairs(Tags.row) do
+		if not keep[model] then
+			pcall(tag.gui.Destroy, tag.gui)
+			Tags.row[model] = nil
+		end
+	end
+end
+Tags.holder = make("Folder", Menu.gui.Parent, { Name = "CheeseHubTags" })
+task.spawn(function()
+	while running do
+		drawing(not CFG.SaveGpu)
+		guarded("tags", drawTags)
+		task.wait(0.5)
+	end
+end)
 
 -- ============================ teardown ============================
 _G.__CheeseHub = {
@@ -3142,12 +3795,23 @@ _G.__CheeseHub = {
 		end
 		table.clear(connections)
 		pcall(Move.stop)
+		for _, c in ipairs(Menu.links) do
+			pcall(function()
+				c:Disconnect()
+			end)
+		end
+		drawing(true)
+		clearTags()
 		pcall(function()
-			theGui:Destroy()
+			Tags.holder:Destroy()
+		end)
+		pcall(function()
+			Menu.gui:Destroy()
 		end)
 		_G.__CheeseHub = nil
 	end,
 	CFG = CFG,
 	Proof = Proof,
+	Menu = Menu,
 	log = LOGS.lines,
 }
