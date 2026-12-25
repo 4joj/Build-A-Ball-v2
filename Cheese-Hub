@@ -1,4 +1,4 @@
--- Cheese Hub  ·  by 1xjo  ·  b0004
+-- Cheese Hub  ·  by 1xjo  ·  b0005
 -- Auto-farm for "Start A Cheese Farm" (place 91005781561061, XMAS build).
 -- Every number about cows, cheese, prices, reach and timing is read from the game's own modules.
 -- What it sends, taken from the client scripts in the dump:
@@ -20,7 +20,7 @@ local RunService = game:GetService("RunService")
 local PathfindingService = game:GetService("PathfindingService")
 
 local LocalPlayer = Players.LocalPlayer
-local BUILD = "b0004"
+local BUILD = "b0005"
 local PLACE = 91005781561061
 local SOURCE = "https://raw.githubusercontent.com/4joj/Build-A-Ball-v2/main/Cheese-Hub"
 
@@ -335,6 +335,9 @@ local S = {
 	mixFrom = nil,
 	collectedAt = nil,
 	trainFrom = nil,
+	trainedAt = 0, -- last time Strength really went up
+	turnUntil = 0,
+	trainNote = "waiting for a free moment",
 	leadLabel = nil,
 	shoppedAt = nil,
 	notice = nil, -- last message from the game
@@ -1882,34 +1885,98 @@ function Do.await()
 	return false
 end
 
+local function onPost(stand)
+	local root = rootPart()
+	return root ~= nil and stand.Parent ~= nil and G.RangeMath.atPost(root.Position, stand.Position)
+end
+-- what the FARM tab says about training
+local function trainNote(text)
+	if S.trainNote ~= text then
+		S.trainNote = text
+		logLine("[TRAIN]", text)
+	end
+end
+
 function Do.train()
-	if not (CFG.Train and Proof.ok("TRAIN") and rested("train")) then
+	if not CFG.Train then
+		trainNote("switched off")
+		return false
+	end
+	if not Proof.ok("TRAIN") then
+		trainNote("stopped, see CONFIG")
+		return false
+	end
+	if not rested("train") then
+		return false
+	end
+	local stand = dig(myPlot(), "TrainingPost/Stand")
+	if not stand then
+		trainNote("no training post on this plot")
+		return false
+	end
+	local strength = G.RangeMath.playerStrength(S.farm)
+	if strength >= G.RangeCfg.MaxStrength then
+		trainNote("Strength is maxed")
 		return false
 	end
 	local goal = S.goal
-	local stand = dig(myPlot(), "TrainingPost/Stand")
-	if not goal or not stand then
-		return false
+	status(goal and string.format("training for %s: %s / %s", goal.rarity, short(strength), short(goal.need)) or "training: " .. short(strength) .. " Strength")
+	-- the game counts anyone within Training.Reach of the pad, so anywhere on it will do
+	if not onPost(stand) then
+		trainNote("walking to the post")
+		Move.to(stand, G.RangeCfg.Training.Reach - 1, 25)
+		if not running or not CFG.Enabled then
+			return true
+		end
 	end
-	status(string.format("training for %s: %s / %s", goal.rarity, short(G.RangeMath.playerStrength(S.farm)), short(goal.need)))
-	if not Move.to(stand, 1.2, 25) or not holdLasso() then
+	if not onPost(stand) then
+		-- the path gave up close by: go straight for the pad
+		local root, humanoid = rootPart()
+		local limit = os.clock() + 2
+		while running and CFG.Enabled and root and flat(root.Position, stand.Position) < 14 and not onPost(stand) and os.clock() < limit do
+			humanoid:MoveTo(stand.Position)
+			task.wait(0.1)
+			root, humanoid = rootPart()
+		end
+	end
+	if not onPost(stand) then
+		trainNote("can't reach the post")
 		quiet("train", 5)
 		return true
 	end
-	local before = G.RangeMath.playerStrength(S.farm)
+	if not holdLasso() then
+		trainNote("no lasso on the hotbar")
+		quiet("train", 5)
+		return true
+	end
 	local from = os.clock()
 	S.trainFrom = S.trainFrom or from
 	while running and CFG.Enabled and os.clock() - from < 2.5 do
 		task.wait(0.1)
 	end
-	if Mini.trained > from or G.RangeMath.playerStrength(S.farm) > before then
+	if Mini.trained > from or G.RangeMath.playerStrength(S.farm) > strength then
 		Proof.works("TRAIN")
 		S.trainFrom = nil
+		S.trainedAt = os.clock()
+		trainNote("on the post")
 	elseif os.clock() - S.trainFrom > 9 then
+		trainNote("on the post, but no Strength comes in")
 		Proof.miss("TRAIN", "standing on the post with the lasso adds no Strength")
 		S.trainFrom = nil
 	end
 	return true
+end
+-- chores and calves can fill every minute, so training gets a turn once it has waited too long
+function Do.trainTurn()
+	local t = os.clock()
+	if t < S.turnUntil then
+		return Do.train()
+	end
+	if CFG.Train and t - math.max(S.trainedAt, S.since) > 60 and t - S.turnUntil > 60 then
+		S.turnUntil = t + 20
+		return Do.train()
+	end
+	return false
 end
 
 -- ---- shopping ----
@@ -2359,7 +2426,7 @@ local ORDER = {
 	function()
 		return Do.mix(true)
 	end,
-	Do.switch, Do.buy, Do.feed, Do.await, Do.shop,
+	Do.switch, Do.buy, Do.await, Do.trainTurn, Do.feed, Do.shop,
 	function()
 		return Do.hunt(false)
 	end,
@@ -2721,7 +2788,7 @@ local TIPS = {
 	Feed = "Feeds the food you carry to the cow that gains most from it.",
 	Catch = "Lassos calves that beat your weakest placed cow.",
 	Guaranteed = "Waits for the timed Legendary, Mythic and Secret spawns.",
-	Train = "Trains Strength while there's nothing better to do.",
+	Train = "Stands on your training post with the lasso whenever there's a free moment.",
 	EquipBest = "Uses the game's EQUIP BEST when a better cow is in the bag.",
 	SellCows = "Sells weak cows from the bag. The rules under Never sell always win.",
 	KeepHuge = "Huge cows are never sold.",
@@ -3222,6 +3289,10 @@ local function buildMenu()
 	local L, R = makePage("FARM")
 	check(L, "Enabled", "Run the farm")
 	addPresets(L)
+	local live = {}
+	addHeader(L, "Strength")
+	check(L, "Train", "Auto train")
+	live.train = addText(L, "", 18)
 	addHeader(L, "Cheese")
 	check(L, "Milk", "Hand-milk cows")
 	check(L, "Collect", "Collect the tank")
@@ -3235,7 +3306,6 @@ local function buildMenu()
 	addHeader(L, "Cows")
 	check(L, "Feed", "Feed cows")
 	addHeader(R, "Right now")
-	local live = {}
 	live.task = addText(R, "", 34)
 	live.task.TextWrapped = true
 	live.task.TextColor3 = T.text
@@ -3268,7 +3338,6 @@ local function buildMenu()
 	addHeader(L, "Catching")
 	check(L, "Catch", "Catch better calves")
 	check(L, "Guaranteed", "Guaranteed spawns")
-	check(L, "Train", "Train for the next")
 	check(L, "EquipBest", "Keep best cows out")
 	addSlider(L, "MinGain", "Must be better by", 0, 100, 1, "%")
 	addRarity(L, "CatchFrom", "Catch from")
@@ -3378,7 +3447,7 @@ local function buildMenu()
 		place(CFG.WinX, CFG.WinY)
 	end)
 	local skinButton
-	skinButton = addButton(L, "Hide: " .. CFG.Skin, T.cream, T.text, function()
+	skinButton = addButton(L, "Theme: " .. CFG.Skin, T.cream, T.text, function()
 		local at = 0
 		for i, skin in ipairs(SKINS) do
 			if skin[1] == CFG.Skin then
@@ -3591,6 +3660,7 @@ local function buildMenu()
 			live.task.Text = tostring(stats.status)
 			live.cash.Text = perMinute
 			live.strength.Text = S.farm and short(G.RangeMath.playerStrength(S.farm)) .. " Strength" or "waiting"
+			live.train.Text = CFG.Train and S.trainNote or "off, so Strength won't grow"
 			live.goal.Text = S.goal and ("next: " .. S.goal.rarity .. " at " .. short(S.goal.need)) or "next: nothing worth it"
 			live.plan.Text = stats.plan
 			live.clock.Text = clockText(os.clock() - S.since) .. " on the farm"
