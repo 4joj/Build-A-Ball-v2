@@ -1,4 +1,4 @@
--- Cheese Hub  ·  by 1xjo  ·  b0001
+-- Cheese Hub  ·  by 1xjo  ·  b0002
 -- Auto-farm for "Start A Cheese Farm" (place 91005781561061, XMAS build).
 -- Every number about cows, cheese, prices, reach and timing is read from the game's own modules.
 -- What it sends, taken from the client scripts in the dump:
@@ -20,7 +20,7 @@ local RunService = game:GetService("RunService")
 local PathfindingService = game:GetService("PathfindingService")
 
 local LocalPlayer = Players.LocalPlayer
-local BUILD = "b0001"
+local BUILD = "b0002"
 local PLACE = 91005781561061
 local SOURCE = "https://raw.githubusercontent.com/4joj/Build-A-Ball-v2/main/Cheese-Hub"
 
@@ -100,7 +100,6 @@ local CFG = {
 	AntiIdle = true,
 	Reload = true,
 	LogToFile = false,
-	Theme = "eulen",
 	HideKey = Enum.KeyCode.Insert,
 }
 
@@ -249,6 +248,12 @@ do
 	}) do
 		load(Config, name, name .. "Cfg")
 	end
+	-- pictures for the menu; without them it falls back to the 3D models, then to emoji
+	local pictures = Shared and Shared:FindFirstChild("Icons")
+	local drawn, icons = pcall(function()
+		return pictures and require(pictures)
+	end)
+	G.Pictures = drawn and type(icons) == "table" and type(icons.Pictures) == "table" and icons.Pictures or nil
 	if lowered then
 		pcall(setthreadidentity, before)
 	end
@@ -2417,55 +2422,185 @@ if CFG.Reload and requeue and not _G.__CheeseHubQueued then
 end
 logLine("[SET] Cheese Hub", BUILD, "prompts=" .. (typeof(fireproximityprompt) == "function" and "fireproximityprompt" or "key hold"))
 
--- ============================ GUI (eulen style) ============================
+-- ============================ menu ============================
+-- Everything cow is drawn with plain frames, so it can't fail to load. The small icons are the game's
+-- own: its Icons module gives the picture ids and ReplicatedStorage.Assets the 3D models.
 local T = {
-	bg = Color3.fromRGB(14, 14, 17),
-	bar = Color3.fromRGB(11, 11, 14),
-	side = Color3.fromRGB(16, 16, 20),
-	surf = Color3.fromRGB(22, 23, 28),
-	surf2 = Color3.fromRGB(28, 29, 35),
-	line = Color3.fromRGB(33, 35, 42),
-	text = Color3.fromRGB(232, 234, 239),
-	sub = Color3.fromRGB(140, 146, 158),
-	dim = Color3.fromRGB(92, 98, 110),
-	accent = Color3.fromRGB(59, 130, 246),
-	track = Color3.fromRGB(35, 37, 44),
+	hide = Color3.fromRGB(255, 255, 255),
+	spot = Color3.fromRGB(43, 34, 32),
+	cream = Color3.fromRGB(250, 236, 214),
+	card = Color3.fromRGB(255, 252, 246),
+	line = Color3.fromRGB(231, 210, 178),
+	text = Color3.fromRGB(58, 43, 36),
+	sub = Color3.fromRGB(138, 112, 92),
+	pink = Color3.fromRGB(247, 166, 184),
+	nose = Color3.fromRGB(214, 101, 131),
+	barn = Color3.fromRGB(176, 66, 56),
+	plank = Color3.fromRGB(154, 53, 46),
+	grass = Color3.fromRGB(116, 184, 82),
+	blade = Color3.fromRGB(86, 150, 60),
+	horn = Color3.fromRGB(233, 212, 176),
+	gold = Color3.fromRGB(244, 185, 53),
+	good = Color3.fromRGB(70, 160, 75),
+	bad = Color3.fromRGB(206, 58, 52),
 }
-if CFG.Theme == "turquoise" then
-	T.accent = Color3.fromRGB(43, 224, 196)
+local TITLE, BODY, STRONG = Enum.Font.FredokaOne, Enum.Font.GothamMedium, Enum.Font.GothamBold
+
+local function make(class, parent, props)
+	local o = Instance.new(class)
+	if o:IsA("GuiObject") then
+		o.BorderSizePixel = 0
+	end
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	o.Parent = parent
+	return o
+end
+local function corner(o, r)
+	return make("UICorner", o, { CornerRadius = r and UDim.new(0, r) or UDim.new(1, 0) })
+end
+local function stroke(o, colour, thickness)
+	return make("UIStroke", o, { Color = colour, Thickness = thickness or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+end
+local function box(parent, x, y, w, h, colour, r, props)
+	local o = make("Frame", parent, { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundColor3 = colour })
+	if r ~= 0 then
+		corner(o, r)
+	end
+	for k, v in pairs(props or {}) do
+		o[k] = v
+	end
+	return o
+end
+local function label(parent, text, size, colour, font, props)
+	local o = make("TextLabel", parent, {
+		BackgroundTransparency = 1, Font = font or BODY, TextSize = size, TextColor3 = colour or T.text, Text = text,
+		TextXAlignment = Enum.TextXAlignment.Left, Size = UDim2.new(1, 0, 0, size + 6),
+	})
+	for k, v in pairs(props or {}) do
+		o[k] = v
+	end
+	return o
+end
+-- a cow patch: three overlapping round shapes, scaled to w x h
+local function patch(parent, x, y, w, h, turn, z)
+	for _, p in ipairs({ { 0, 0.1, 0.72, 0.78 }, { 0.34, 0, 0.62, 0.62 }, { 0.3, 0.36, 0.7, 0.64 } }) do
+		box(parent, x + p[1] * w, y + p[2] * h, p[3] * w, p[4] * h, T.spot, nil, { Rotation = turn or 0, ZIndex = z or 1 })
+	end
 end
 
-local function corner(o, r)
-	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, r or 6)
-	c.Parent = o
-	return c
+-- a game icon: the picture if the game has one, else its 3D model, else an emoji
+local function icon(parent, path, emoji, x, y, size, z)
+	local id = G.Pictures and G.Pictures[path]
+	if id then
+		return make("ImageLabel", parent, {
+			BackgroundTransparency = 1, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(size, size),
+			Image = "rbxassetid://" .. tostring(id), ScaleType = Enum.ScaleType.Fit, ZIndex = z or 1,
+		})
+	end
+	local model = dig(ReplicatedStorage, "Assets/" .. path)
+	if model and model:IsA("Model") then
+		local view = make("ViewportFrame", parent, {
+			BackgroundTransparency = 1, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(size, size),
+			Ambient = Color3.fromRGB(190, 190, 190), LightColor = Color3.fromRGB(255, 255, 255), ZIndex = z or 1,
+		})
+		local ok = pcall(function()
+			local copy = model:Clone()
+			copy:PivotTo(CFrame.Angles(0, math.rad(string.sub(path, 1, 5) == "Cows/" and 330 or 200), 0))
+			copy.Parent = view
+			local at, span = copy:GetBoundingBox()
+			local back = math.max(span.X, span.Y, span.Z) * 1.95
+			view.CurrentCamera = make("Camera", view, {
+				FieldOfView = 30,
+				CFrame = CFrame.lookAt(at.Position + Vector3.new(0, span.Y * 0.25, -back), at.Position),
+			})
+		end)
+		if ok then
+			return view
+		end
+		view:Destroy()
+	end
+	return label(parent, emoji, math.floor(size * 0.8), T.text, BODY, {
+		Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(size, size),
+		TextXAlignment = Enum.TextXAlignment.Center, ZIndex = z or 1,
+	})
 end
-local function stroke(o, col, th)
-	local s = Instance.new("UIStroke")
-	s.Color = col
-	s.Thickness = th or 1
-	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-	s.Parent = o
-	return s
+
+local ICON = {
+	FARM = { "Icons/Cheese", "🧀" }, CALVES = { "Cows/MiniCow", "🐄" }, SHOP = { "Icons/Coin", "🪙" }, CONFIG = { "Icons/Gear", "⚙️" },
+	Enabled = { "Cows/DairyCow", "🐄" }, Milk = { "Icons/Bottle", "🥛" }, Collect = { "Bucket", "🪣" },
+	Mix = { "Icons/AutoMixer", "🥣" }, Press = { "Icons/Cheese", "🧀" }, ManagePress = { "Icons/AutomationPack", "⚙️" },
+	Till = { "Icons/Coin", "🪙" }, Haggle = { "Icons/Trade", "🤝" }, CashierSpecials = { "Icons/VipStall", "👑" },
+	Feed = { "Feed/Hay", "🌾" }, Catch = { "Range/LassoIcon", "🤠" }, Guaranteed = { "Icons/Star", "⭐" },
+	Train = { "Store/Strength1", "💪" }, EquipBest = { "Icons/Fence", "🚧" }, SellCows = { "Icons/Bag", "🎒" },
+	KeepHuge = { "Cows/TitanCow", "🐂" }, KeepMutated = { "Icons/Rainbow", "🌈" }, BuyUpgrades = { "Icons/Sign", "🪧" },
+	BuyLasso = { "Lassos/ReinforcedFiber/Display", "🤠" }, BuyFood = { "Feed/Carrot", "🥕" }, Gifts = { "Icons/Gift", "🎁" },
+	Quests = { "Icons/Calendar", "📅" }, WinterPresent = { "Icons/Snowflake", "❄️" }, Crates = { "Crate/Calf", "📦" },
+	LikeReward = { "Icons/Like", "👍" }, Bubble = { "Icons/Bolt", "⚡" }, Rebirth = { "Icons/Rebirth", "♻️" },
+	AntiIdle = { "Icons/Afk", "💤" }, Reload = { "Icons/House", "🏠" }, LogToFile = { "Icons/Book", "📖" },
+	money = { "Icons/Coin", "🪙" }, strength = { "Store/Strength1", "💪" }, goal = { "Icons/Star", "⭐" },
+	wheels = { "Icons/Cheese", "🧀" }, haggles = { "Icons/Trade", "🤝" }, calves = { "Cows/MiniCow", "🐄" }, bought = { "Icons/Sign", "🪧" },
+}
+
+-- the cow that looks over the top of the menu
+local function cowHead(parent)
+	local head = box(parent, 14, -40, 92, 92, T.hide, 0, { BackgroundTransparency = 1, ZIndex = 5 })
+	for side = 0, 1 do
+		box(head, side == 0 and -4 or 68, 22, 28, 17, T.spot, nil, { Rotation = side == 0 and 18 or -18, ZIndex = 5 })
+		box(head, side == 0 and 3 or 71, 26, 18, 9, T.pink, nil, { Rotation = side == 0 and 18 or -18, ZIndex = 5 })
+		local horn = box(head, side == 0 and 21 or 61, 2, 10, 22, T.horn, nil, { Rotation = side == 0 and -16 or 16, ZIndex = 5 })
+		stroke(horn, T.spot, 2)
+	end
+	local face = box(head, 16, 12, 60, 62, T.hide, 26, { ZIndex = 6 })
+	stroke(face, T.spot, 3)
+	box(head, 46, 20, 26, 28, T.spot, 13, { ZIndex = 7 })
+	box(head, 34, 9, 24, 13, T.spot, nil, { ZIndex = 7 })
+	local eyes = {}
+	for side = 0, 1 do
+		local eye = box(head, side == 0 and 29 or 53, 28, 11, 13, side == 0 and T.spot or T.hide, nil, { ZIndex = 8 })
+		eyes[side + 1] = eye
+		if side == 1 then
+			box(eye, 2, 2, 7, 9, T.spot, nil, { ZIndex = 9 })
+		end
+		box(eye, 6, 2, 4, 4, T.hide, nil, { ZIndex = 10 })
+	end
+	local snout = box(head, 12, 48, 68, 34, T.pink, 17, { ZIndex = 9 })
+	stroke(snout, T.spot, 3)
+	box(snout, 15, 9, 9, 12, T.nose, nil, { ZIndex = 10 })
+	box(snout, 44, 9, 9, 12, T.nose, nil, { ZIndex = 10 })
+	-- hay stalk in the corner of the mouth
+	box(snout, 56, 25, 28, 4, T.gold, nil, { Rotation = 22, ZIndex = 11 })
+	return head, eyes
 end
-local function padAll(o, l, t, r, b)
-	local p = Instance.new("UIPadding")
-	p.PaddingLeft = UDim.new(0, l)
-	p.PaddingTop = UDim.new(0, t or l)
-	p.PaddingRight = UDim.new(0, r or l)
-	p.PaddingBottom = UDim.new(0, b or t or l)
-	p.Parent = o
-	return p
+
+-- the small cow that walks along the grass; it lies still while the farm is paused
+local function walkingCow(parent)
+	local cow = box(parent, 0, 5, 44, 34, T.hide, 0, { BackgroundTransparency = 1, ZIndex = 4 })
+	local legs = {}
+	for i = 1, 4 do
+		legs[i] = box(cow, ({ 9, 14, 25, 30 })[i], 19, 5, 13, i % 2 == 0 and T.spot or T.hide, 2, { ZIndex = 4 })
+	end
+	local body = box(cow, 5, 6, 33, 18, T.hide, 9, { ZIndex = 5 })
+	stroke(body, T.spot, 2)
+	box(cow, 11, 7, 11, 9, T.spot, nil, { ZIndex = 6 })
+	box(cow, 25, 13, 9, 9, T.spot, nil, { ZIndex = 6 })
+	box(cow, 17, 22, 8, 5, T.pink, nil, { ZIndex = 6 })
+	local tail = box(cow, 1, 9, 3, 13, T.spot, nil, { ZIndex = 4, Rotation = 14 })
+	local head = box(cow, 32, 1, 14, 14, T.hide, 6, { ZIndex = 7 })
+	stroke(head, T.spot, 2)
+	box(cow, 37, 4, 3, 4, T.spot, nil, { ZIndex = 8 })
+	box(cow, 40, 8, 8, 7, T.pink, nil, { ZIndex = 8 })
+	box(cow, 30, 0, 6, 4, T.spot, nil, { ZIndex = 8, Rotation = 20 })
+	return cow, legs, tail
 end
 
 local function buildMenu()
-	local gui = Instance.new("ScreenGui")
-	gui.Name = "CheeseHub_" .. tostring(math.random(1000, 9999))
-	gui.ResetOnSpawn = false
-	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	gui.DisplayOrder = 9999
-	gui.IgnoreGuiInset = true
+	local W, H, TOP, SIDE, FOOT = 680, 470, 58, 138, 42
+	local gui = make("ScreenGui", nil, {
+		Name = "CheeseHub_" .. tostring(math.random(1000, 9999)), ResetOnSpawn = false,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 9999, IgnoreGuiInset = true,
+	})
 	pcall(function()
 		gui.Parent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
 	end)
@@ -2473,760 +2608,504 @@ local function buildMenu()
 		gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 	end
 
-	local win = Instance.new("Frame")
-	win.Size = UDim2.fromOffset(640, 440)
-	win.Position = UDim2.fromScale(0.5, 0.5)
-	win.AnchorPoint = Vector2.new(0.5, 0.5)
-	win.BackgroundColor3 = T.bg
-	win.BorderSizePixel = 0
-	win.Parent = gui
-	corner(win, 8)
-	stroke(win, T.accent, 1)
+	local win = make("Frame", gui, {
+		Size = UDim2.fromOffset(W, H), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundColor3 = T.hide, Active = true,
+	})
+	corner(win, 18)
+	stroke(win, T.spot, 4)
 
-	local bar = Instance.new("Frame")
-	bar.Size = UDim2.new(1, 0, 0, 38)
-	bar.BackgroundColor3 = T.bar
-	bar.BorderSizePixel = 0
-	bar.Parent = win
-	corner(bar, 8)
-	local barFlat = Instance.new("Frame")
-	barFlat.Size = UDim2.new(1, 0, 0, 10)
-	barFlat.Position = UDim2.new(0, 0, 1, -10)
-	barFlat.BackgroundColor3 = T.bar
-	barFlat.BorderSizePixel = 0
-	barFlat.Parent = bar
+	-- a CanvasGroup clips to its rounded corners, so the patches can run off the edges like a real hide
+	local art = make("CanvasGroup", win, { Size = UDim2.fromScale(1, 1), BackgroundColor3 = T.hide, BorderSizePixel = 0 })
+	corner(art, 18)
+	patch(art, -30, -22, 74, 62)
+	patch(art, 296, -26, 104, 58, -8)
+	patch(art, 430, 22, 78, 44, 10)
+	patch(art, 548, -30, 92, 60, 6)
+	patch(art, 640, 34, 60, 50)
 
-	local logo = Instance.new("Frame")
-	logo.Size = UDim2.fromOffset(22, 22)
-	logo.Position = UDim2.fromOffset(12, 8)
-	logo.BackgroundColor3 = T.accent
-	logo.BorderSizePixel = 0
-	logo.Parent = bar
-	corner(logo, 6)
-	local li1 = Instance.new("Frame")
-	li1.Size = UDim2.fromOffset(8, 8)
-	li1.Position = UDim2.fromOffset(4, 4)
-	li1.BackgroundColor3 = T.bar
-	li1.BorderSizePixel = 0
-	li1.Parent = logo
-	corner(li1, 2)
-	local li2 = Instance.new("Frame")
-	li2.Size = UDim2.fromOffset(5, 5)
-	li2.Position = UDim2.fromOffset(12, 12)
-	li2.BackgroundColor3 = T.bar
-	li2.BorderSizePixel = 0
-	li2.Parent = logo
-	corner(li2, 2)
+	local body = make("Frame", art, {
+		Position = UDim2.fromOffset(0, TOP), Size = UDim2.new(1, 0, 1, -TOP), BackgroundColor3 = T.cream, ClipsDescendants = true,
+	})
+	-- milk running down from the hide
+	for i, drop in ipairs({ { 150, 26, 14 }, { 176, 16, 9 }, { 262, 20, 18 }, { 356, 15, 10 }, { 378, 24, 17 }, { 474, 18, 9 }, { 560, 26, 16 }, { 640, 16, 11 } }) do
+		box(body, drop[1], -14, drop[2], 14 + drop[3], T.hide, nil, { ZIndex = i % 2 + 2 })
+	end
 
-	local titleLbl = Instance.new("TextLabel")
-	titleLbl.BackgroundTransparency = 1
-	titleLbl.Position = UDim2.fromOffset(44, 5)
-	titleLbl.Size = UDim2.fromOffset(360, 16)
-	titleLbl.Font = Enum.Font.GothamBold
-	titleLbl.TextSize = 13
-	titleLbl.TextColor3 = T.text
-	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
-	titleLbl.Text = "Cheese Hub"
-	titleLbl.Parent = bar
-	local subLbl = Instance.new("TextLabel")
-	subLbl.BackgroundTransparency = 1
-	subLbl.Position = UDim2.fromOffset(44, 20)
-	subLbl.Size = UDim2.fromOffset(380, 13)
-	subLbl.Font = Enum.Font.Gotham
-	subLbl.TextSize = 11
-	subLbl.TextColor3 = T.sub
-	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.Text = "Start A Cheese Farm  ·  by 1xjo  ·  " .. BUILD
-	subLbl.Parent = bar
-
-	local function barBtn(x, glyph)
-		local b = Instance.new("TextButton")
-		b.Size = UDim2.fromOffset(26, 26)
-		b.Position = UDim2.new(1, x, 0, 6)
-		b.BackgroundColor3 = T.surf2
-		b.AutoButtonColor = true
-		b.Font = Enum.Font.GothamBold
-		b.TextSize = 14
-		b.TextColor3 = T.sub
-		b.Text = glyph
-		b.Parent = bar
-		corner(b, 6)
+	local bar = make("Frame", win, { Size = UDim2.new(1, 0, 0, TOP), BackgroundTransparency = 1, ZIndex = 4, Active = true })
+	local head, eyes = cowHead(win)
+	local plate = box(bar, 112, 10, 176, 38, T.card, 12, { ZIndex = 5 })
+	stroke(plate, T.spot, 2)
+	label(plate, "Cheese Hub", 20, T.text, TITLE, { Position = UDim2.fromOffset(12, 2), Size = UDim2.new(1, -16, 0, 22), ZIndex = 6 })
+	label(plate, "moo  ·  by 1xjo  ·  " .. BUILD, 10, T.sub, STRONG, { Position = UDim2.fromOffset(12, 22), Size = UDim2.new(1, -16, 0, 12), ZIndex = 6 })
+	local function barButton(x, glyph, colour)
+		local b = make("TextButton", bar, {
+			Size = UDim2.fromOffset(30, 30), Position = UDim2.new(1, x, 0, 14), BackgroundColor3 = colour, Font = TITLE,
+			TextSize = 16, TextColor3 = T.text, Text = glyph, ZIndex = 6,
+		})
+		corner(b)
+		stroke(b, T.spot, 2)
 		return b
 	end
-	local closeBtn = barBtn(-32, "X")
-	local minBtn = barBtn(-62, "-")
+	local closeButton, minButton = barButton(-44, "X", T.pink), barButton(-82, "-", T.card)
 
-	local body = Instance.new("Frame")
-	body.Size = UDim2.new(1, 0, 1, -38)
-	body.Position = UDim2.fromOffset(0, 38)
-	body.BackgroundTransparency = 1
-	body.Parent = win
-
-	local side = Instance.new("Frame")
-	side.Size = UDim2.new(0, 120, 1, 0)
-	side.BackgroundColor3 = T.side
-	side.BorderSizePixel = 0
-	side.Parent = body
-	local sideCap = Instance.new("TextLabel")
-	sideCap.BackgroundTransparency = 1
-	sideCap.Position = UDim2.fromOffset(16, 12)
-	sideCap.Size = UDim2.fromOffset(90, 12)
-	sideCap.Font = Enum.Font.GothamBold
-	sideCap.TextSize = 10
-	sideCap.TextColor3 = T.dim
-	sideCap.TextXAlignment = Enum.TextXAlignment.Left
-	sideCap.Text = "MENU"
-	sideCap.Parent = side
-	local tabHolder = Instance.new("Frame")
-	tabHolder.Position = UDim2.fromOffset(8, 32)
-	tabHolder.Size = UDim2.new(1, -16, 1, -40)
-	tabHolder.BackgroundTransparency = 1
-	tabHolder.Parent = side
-	local tabLay = Instance.new("UIListLayout")
-	tabLay.Padding = UDim.new(0, 4)
-	tabLay.Parent = tabHolder
-
-	local content = Instance.new("Frame")
-	content.Position = UDim2.fromOffset(120, 0)
-	content.Size = UDim2.new(1, -120, 1, 0)
-	content.BackgroundColor3 = T.bg
-	content.BorderSizePixel = 0
-	content.Parent = body
-
-	local footer = Instance.new("Frame")
-	footer.Size = UDim2.new(1, 0, 0, 26)
-	footer.Position = UDim2.new(0, 0, 1, -26)
-	footer.BackgroundColor3 = T.bar
-	footer.BorderSizePixel = 0
-	footer.Parent = content
-	local fdot = Instance.new("Frame")
-	fdot.Size = UDim2.fromOffset(7, 7)
-	fdot.Position = UDim2.fromOffset(12, 10)
-	fdot.BackgroundColor3 = T.accent
-	fdot.BorderSizePixel = 0
-	fdot.Parent = footer
-	corner(fdot, 4)
-	local statusLbl = Instance.new("TextLabel")
-	statusLbl.BackgroundTransparency = 1
-	statusLbl.Position = UDim2.fromOffset(26, 0)
-	statusLbl.Size = UDim2.new(1, -36, 1, 0)
-	statusLbl.Font = Enum.Font.Gotham
-	statusLbl.TextSize = 11
-	statusLbl.TextColor3 = T.sub
-	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
-	statusLbl.Text = "idle"
-	statusLbl.Parent = footer
-
-	local pageArea = Instance.new("Frame")
-	pageArea.Size = UDim2.new(1, 0, 1, -26)
-	pageArea.BackgroundTransparency = 1
-	pageArea.Parent = content
-
-	local ord = {}
-	local redraw = {} -- repaints every control after a config load
-	local function nextOrd(colv)
-		ord[colv] = (ord[colv] or 0) + 1
-		return ord[colv]
+	-- barn wall with the tabs on it
+	local side = make("Frame", body, { Size = UDim2.new(0, SIDE, 1, 0), BackgroundColor3 = T.barn })
+	for i = 1, 5 do
+		box(side, i * 23, 0, 2, H, T.plank, 0)
 	end
-	local function addHeader(colv, txt, first)
-		local h = Instance.new("TextLabel")
-		h.Size = UDim2.new(1, 0, 0, first and 16 or 26)
-		h.LayoutOrder = nextOrd(colv)
-		h.BackgroundTransparency = 1
-		h.Font = Enum.Font.GothamBold
-		h.TextSize = 10
-		h.TextColor3 = T.sub
-		h.TextXAlignment = Enum.TextXAlignment.Left
-		h.TextYAlignment = Enum.TextYAlignment.Bottom
-		h.Text = string.upper(txt)
-		h.Parent = colv
+	make("Frame", side, { Position = UDim2.new(1, -4, 0, 0), Size = UDim2.new(0, 4, 1, 0), BackgroundColor3 = T.card })
+
+	-- grass along the bottom
+	local grass = make("Frame", body, { Position = UDim2.new(0, 0, 1, -FOOT), Size = UDim2.new(1, 0, 0, FOOT), BackgroundColor3 = T.grass, ZIndex = 3 })
+	for i = 0, 33 do
+		box(grass, i * 21 + (i * 7) % 11 - 6, -6 - (i * 5) % 6, 5, 16, i % 3 == 0 and T.blade or T.grass, nil, { Rotation = (i % 2 == 0 and 14 or -14), ZIndex = 3 })
 	end
-	local function addCheck(colv, key, label, onChange)
-		local row = Instance.new("TextButton")
-		row.Size = UDim2.new(1, 0, 0, 28)
-		row.LayoutOrder = nextOrd(colv)
-		row.BackgroundTransparency = 1
-		row.AutoButtonColor = false
-		row.Text = ""
-		row.Parent = colv
-		local box = Instance.new("Frame")
-		box.Size = UDim2.fromOffset(17, 17)
-		box.Position = UDim2.fromOffset(0, 6)
-		box.BackgroundColor3 = CFG[key] and T.accent or T.surf
-		box.BorderSizePixel = 0
-		box.Parent = row
-		corner(box, 4)
-		local bst = stroke(box, CFG[key] and T.accent or T.line, 1)
-		local tick = Instance.new("TextLabel")
-		tick.BackgroundTransparency = 1
-		tick.Size = UDim2.fromScale(1, 1)
-		tick.Font = Enum.Font.GothamBold
-		tick.TextSize = 12
-		tick.TextColor3 = Color3.fromRGB(255, 255, 255)
-		tick.Text = "✓"
-		tick.Visible = CFG[key] == true
-		tick.Parent = box
-		local lbl = Instance.new("TextLabel")
-		lbl.BackgroundTransparency = 1
-		lbl.Position = UDim2.fromOffset(27, 0)
-		lbl.Size = UDim2.new(1, -27, 1, 0)
-		lbl.Font = Enum.Font.Gotham
-		lbl.TextSize = 13
-		lbl.TextColor3 = CFG[key] and T.text or T.sub
-		lbl.TextXAlignment = Enum.TextXAlignment.Left
-		lbl.Text = label
-		lbl.Parent = row
-		local function render()
-			box.BackgroundColor3 = CFG[key] and T.accent or T.surf
-			bst.Color = CFG[key] and T.accent or T.line
-			tick.Visible = CFG[key] == true
-			lbl.TextColor3 = CFG[key] and T.text or T.sub
+	local statusLabel = label(grass, "", 13, T.hide, STRONG, {
+		Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -32, 1, 0), ZIndex = 5, TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+	make("UIStroke", statusLabel, { Color = Color3.fromRGB(48, 92, 34), Thickness = 1.5 })
+	local field = make("Frame", grass, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 4 })
+	local cow, legs, tail = walkingCow(field)
+
+	local pageArea = make("Frame", body, { Position = UDim2.fromOffset(SIDE, 0), Size = UDim2.new(1, -SIDE, 1, -FOOT), BackgroundTransparency = 1, ZIndex = 2 })
+
+	-- ---- controls ----
+	local order, redraw = {}, {}
+	local function nextOrder(column)
+		order[column] = (order[column] or 0) + 1
+		return order[column]
+	end
+	local function rowOf(column, height, class)
+		return make(class or "Frame", column, { Size = UDim2.new(1, 0, 0, height), BackgroundTransparency = 1, LayoutOrder = nextOrder(column), ZIndex = 3 })
+	end
+	local function addHeader(column, text)
+		local row = rowOf(column, 24)
+		box(row, 0, 9, 12, 9, T.spot, nil, { ZIndex = 3 })
+		box(row, 7, 6, 8, 8, T.spot, nil, { ZIndex = 3 })
+		label(row, text, 14, T.text, TITLE, { Position = UDim2.fromOffset(21, 3), Size = UDim2.new(1, -21, 0, 20), ZIndex = 3 })
+	end
+	local function addText(column, text, height, iconKey)
+		local row = rowOf(column, height or 20)
+		local x = 0
+		if iconKey then
+			icon(row, ICON[iconKey][1], ICON[iconKey][2], 0, 1, 18, 3)
+			x = 24
 		end
+		return label(row, text, 12, T.sub, BODY, {
+			Position = UDim2.fromOffset(x, 0), Size = UDim2.new(1, -x, 1, 0), ZIndex = 3,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+	end
+	-- a switch whose knob turns into a cow's nose when it's on
+	local function check(column, key, text)
+		local row = rowOf(column, 30, "TextButton")
+		row.Text = ""
+		row.AutoButtonColor = false
+		icon(row, ICON[key][1], ICON[key][2], 0, 3, 24, 3)
+		local name = label(row, text, 13, T.text, BODY, { Position = UDim2.fromOffset(31, 0), Size = UDim2.new(1, -78, 1, 0), ZIndex = 3, TextTruncate = Enum.TextTruncate.AtEnd })
+		local groove = make("Frame", row, { Position = UDim2.new(1, -42, 0, 5), Size = UDim2.fromOffset(40, 20), BackgroundColor3 = T.line, ZIndex = 3 })
+		corner(groove)
+		stroke(groove, T.spot, 2)
+		local knob = box(groove, 1, 1, 22, 18, T.hide, nil, { ZIndex = 4 })
+		stroke(knob, T.spot, 2)
+		local nostrils = { box(knob, 6, 6, 3, 6, T.nose, nil, { ZIndex = 5 }), box(knob, 13, 6, 3, 6, T.nose, nil, { ZIndex = 5 }) }
+		local function render(slide)
+			local on = CFG[key] == true
+			groove.BackgroundColor3 = on and T.grass or T.line
+			knob.BackgroundColor3 = on and T.pink or T.hide
+			name.TextColor3 = on and T.text or T.sub
+			nostrils[1].Visible, nostrils[2].Visible = on, on
+			local to = UDim2.fromOffset(on and 17 or 1, 1)
+			if slide then
+				TweenService:Create(knob, TweenInfo.new(0.16, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Position = to }):Play()
+			else
+				knob.Position = to
+			end
+		end
+		render(false)
+		table.insert(redraw, function()
+			render(false)
+		end)
 		row.Activated:Connect(function()
 			CFG[key] = not CFG[key]
 			logLine("[SET]", key, "=", tostring(CFG[key]))
-			render()
-			if onChange then
-				pcall(onChange, CFG[key])
+			if CFG[key] then
+				Proof.reset(key)
 			end
+			render(true)
 			saveConfig()
 		end)
-		return render
 	end
-	local function addSlider(colv, key, label, lo, hi, step, suffix, onChange, fmtFn, editable, parseFn)
-		local row = Instance.new("Frame")
-		row.Size = UDim2.new(1, 0, 0, 46)
-		row.LayoutOrder = nextOrd(colv)
-		row.BackgroundTransparency = 1
-		row.Parent = colv
-		local lbl = Instance.new("TextLabel")
-		lbl.BackgroundTransparency = 1
-		lbl.Size = UDim2.new(1, editable and -92 or -76, 0, 18)
-		lbl.TextTruncate = Enum.TextTruncate.AtEnd
-		lbl.Position = UDim2.fromOffset(0, 2)
-		lbl.Font = Enum.Font.Gotham
-		lbl.TextSize = 13
-		lbl.TextColor3 = T.text
-		lbl.TextXAlignment = Enum.TextXAlignment.Left
-		lbl.Text = label
-		lbl.Parent = row
-		local val
-		if editable then
-			-- typable value box, kept in sync with the slider
-			val = Instance.new("TextBox")
-			val.Size = UDim2.fromOffset(86, 20)
-			val.Position = UDim2.new(1, -86, 0, 1)
-			val.BackgroundColor3 = T.surf
-			val.BorderSizePixel = 0
-			val.ClearTextOnFocus = false
-			val.TextEditable = true
-			val.Font = Enum.Font.GothamBold
-			val.TextSize = 12
-			val.TextColor3 = T.accent
-			val.TextXAlignment = Enum.TextXAlignment.Right
-			val.Parent = row
-			corner(val, 4)
-			stroke(val, T.line, 1)
-			local vpad = Instance.new("UIPadding")
-			vpad.PaddingRight = UDim.new(0, 6)
-			vpad.PaddingLeft = UDim.new(0, 6)
-			vpad.Parent = val
-		else
-			val = Instance.new("TextLabel")
-			val.Size = UDim2.fromOffset(72, 18)
-			val.Position = UDim2.new(1, -72, 0, 2)
-			val.BackgroundTransparency = 1
-			val.Font = Enum.Font.GothamBold
-			val.TextSize = 12
-			val.TextColor3 = T.accent
-			val.TextXAlignment = Enum.TextXAlignment.Right
-			val.Parent = row
-		end
-		local track = Instance.new("Frame")
-		track.Size = UDim2.new(1, 0, 0, 6)
-		track.Position = UDim2.fromOffset(0, 28)
-		track.BackgroundColor3 = T.track
-		track.BorderSizePixel = 0
-		track.Parent = row
-		corner(track, 3)
-		local fill = Instance.new("Frame")
-		fill.BackgroundColor3 = T.accent
-		fill.BorderSizePixel = 0
-		fill.Size = UDim2.new(0, 0, 1, 0)
-		fill.Parent = track
-		corner(fill, 3)
-		local knob = Instance.new("Frame")
-		knob.Size = UDim2.fromOffset(12, 12)
-		knob.AnchorPoint = Vector2.new(0.5, 0.5)
-		knob.Position = UDim2.new(0, 0, 0.5, 0)
-		knob.BackgroundColor3 = Color3.fromRGB(245, 248, 252)
-		knob.BorderSizePixel = 0
-		knob.Parent = track
-		corner(knob, 6)
-		local function fmt(v)
-			if fmtFn then
-				return fmtFn(v)
-			end
-			if step < 1 then
-				return string.format("%.2f%s", v, suffix or "")
-			end
-			return string.format("%d%s", math.floor(v + 0.5), suffix or "")
-		end
+	-- a slider filled with milk
+	local function addSlider(column, key, text, low, high, step_, suffix)
+		local row = rowOf(column, 44)
+		label(row, text, 13, T.text, BODY, { Size = UDim2.new(1, -70, 0, 20), ZIndex = 3 })
+		local value = label(row, "", 13, T.nose, STRONG, { Position = UDim2.new(1, -70, 0, 0), Size = UDim2.fromOffset(68, 20), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 3 })
+		local trough = make("Frame", row, { Position = UDim2.fromOffset(2, 25), Size = UDim2.new(1, -4, 0, 12), BackgroundColor3 = T.line, ZIndex = 3, Active = true })
+		corner(trough)
+		stroke(trough, T.spot, 2)
+		local milk = make("Frame", trough, { Size = UDim2.fromScale(0, 1), BackgroundColor3 = T.hide, ZIndex = 4 })
+		corner(milk)
+		local knob = make("Frame", trough, { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(24, 18), BackgroundColor3 = T.pink, ZIndex = 5 })
+		corner(knob)
+		stroke(knob, T.spot, 2)
+		box(knob, 6, 6, 3, 6, T.nose, nil, { ZIndex = 6 })
+		box(knob, 15, 6, 3, 6, T.nose, nil, { ZIndex = 6 })
 		local function apply(v)
-			v = math.clamp(v, lo, hi)
-			v = lo + math.floor((v - lo) / step + 0.5) * step
-			v = math.clamp(v, lo, hi)
+			v = math.clamp(low + math.floor((v - low) / step_ + 0.5) * step_, low, high)
 			CFG[key] = v
-			local a = (hi > lo) and (v - lo) / (hi - lo) or 0
-			fill.Size = UDim2.new(a, 0, 1, 0)
-			knob.Position = UDim2.new(a, 0, 0.5, 0)
-			val.Text = fmt(v)
+			local share = (v - low) / (high - low)
+			milk.Size = UDim2.fromScale(share, 1)
+			knob.Position = UDim2.new(share, 11 - 22 * share, 0.5, 0) -- stays inside the trough at both ends
+			value.Text = string.format("%d%s", v, suffix)
 		end
-		apply(CFG[key] or lo)
+		apply(CFG[key])
 		table.insert(redraw, function()
 			apply(CFG[key])
 		end)
 		local dragging = false
-		local function fromX(px)
-			local a = math.clamp((px - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
-			apply(lo + a * (hi - lo))
+		local function follow(x)
+			apply(low + math.clamp((x - trough.AbsolutePosition.X) / math.max(1, trough.AbsoluteSize.X), 0, 1) * (high - low))
 		end
-		track.InputBegan:Connect(function(i)
-			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		trough.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 				dragging = true
-				fromX(i.Position.X)
+				follow(input.Position.X)
 			end
 		end)
-		table.insert(connections, UserInputService.InputChanged:Connect(function(i)
-			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-				fromX(i.Position.X)
+		track(UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				follow(input.Position.X)
 			end
 		end))
-		table.insert(connections, UserInputService.InputEnded:Connect(function(i)
-			if (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) and dragging then
+		track(UserInputService.InputEnded:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
 				dragging = false
-				logLine("[SET]", key, "=", tostring(CFG[key]), "(" .. val.Text .. ")")
-				if onChange then
-					pcall(onChange, CFG[key])
-				end
+				logLine("[SET]", key, "=", tostring(CFG[key]))
 				saveConfig()
 			end
 		end))
-		if editable then
-			val.FocusLost:Connect(function()
-				-- pull the first number out of whatever was typed (strips " P", commas, etc.)
-				local num
-				if parseFn then
-					num = parseFn(val.Text)
-				else
-					num = tonumber((string.gsub(val.Text, "[^%d%.]", "")))
-				end
-				if num then
-					apply(num)
-					logLine("[SET]", key, "=", tostring(CFG[key]), "(typed " .. tostring(num) .. ")")
-					if onChange then
-						pcall(onChange, CFG[key])
-					end
-					saveConfig()
-				else
-					apply(CFG[key] or lo) -- bad input, restore
-				end
-			end)
-		end
 	end
-	local function addButton(colv, label, onClick)
-		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(1, 0, 0, 32)
-		b.LayoutOrder = nextOrd(colv)
-		b.BackgroundColor3 = T.accent
-		b.AutoButtonColor = true
-		b.Font = Enum.Font.GothamBold
-		b.TextSize = 13
-		b.TextColor3 = Color3.fromRGB(8, 14, 20)
-		b.Text = label
-		b.Parent = colv
-		corner(b, 6)
+	local function addButton(column, text, colour, textColour, onClick)
+		local row = rowOf(column, 36)
+		local b = make("TextButton", row, {
+			Position = UDim2.fromOffset(2, 3), Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = colour, Font = TITLE,
+			TextSize = 14, TextColor3 = textColour, Text = text, ZIndex = 3,
+		})
+		corner(b, 10)
+		stroke(b, T.spot, 2)
 		b.Activated:Connect(function()
-			pcall(onClick)
+			local ok, err = pcall(onClick)
+			if not ok then
+				logLine("[ERR] button", tostring(err))
+			end
 		end)
 		return b
 	end
-	local function addText(colv, txt)
-		local l = Instance.new("TextLabel")
-		l.Size = UDim2.new(1, 0, 0, 20)
-		l.LayoutOrder = nextOrd(colv)
-		l.BackgroundTransparency = 1
-		l.Font = Enum.Font.Gotham
-		l.TextSize = 12
-		l.TextColor3 = T.dim
-		l.TextXAlignment = Enum.TextXAlignment.Left
-		l.TextTruncate = Enum.TextTruncate.AtEnd
-		l.Text = txt
-		l.Parent = colv
-		return l
-	end
-
-	local pages = {}
-	local function makePage(name)
-		local page = Instance.new("Frame")
-		page.Name = name
-		page.Size = UDim2.fromScale(1, 1)
-		page.BackgroundTransparency = 1
-		page.Visible = false
-		page.Parent = pageArea
-		local function makeCol(xScale, xOff, wAdj)
-			local col = Instance.new("ScrollingFrame")
-			col.Size = UDim2.new(0.5, wAdj, 1, -24)
-			col.Position = UDim2.new(xScale, xOff, 0, 14)
-			col.BackgroundTransparency = 1
-			col.BorderSizePixel = 0
-			col.ScrollBarThickness = 3
-			col.ScrollBarImageColor3 = T.line
-			col.CanvasSize = UDim2.new()
-			col.AutomaticCanvasSize = Enum.AutomaticSize.Y
-			col.Parent = page
-			padAll(col, 16, 0, 14, 10)
-			local lay = Instance.new("UIListLayout")
-			lay.Padding = UDim.new(0, 2)
-			lay.SortOrder = Enum.SortOrder.LayoutOrder
-			lay.Parent = col
-			return col
-		end
-		local L = makeCol(0, 0, -16)
-		local R = makeCol(0.5, 8, -24)
-		local divider = Instance.new("Frame")
-		divider.Size = UDim2.new(0, 1, 1, -36)
-		divider.Position = UDim2.new(0.5, 0, 0, 18)
-		divider.BackgroundColor3 = T.line
-		divider.BorderSizePixel = 0
-		divider.Parent = page
-		pages[name] = page
-		return page, L, R
-	end
-
-	local tabBtns = {}
-	local function selectTab(name)
-		for n, p in pairs(pages) do
-			p.Visible = (n == name)
-		end
-		for n, t in pairs(tabBtns) do
-			local on = (n == name)
-			t.bg.BackgroundTransparency = on and 0 or 1
-			t.barI.Visible = on
-			t.lbl.TextColor3 = on and T.text or T.sub
-		end
-	end
-	local function addTab(name)
-		local holder = Instance.new("Frame")
-		holder.Size = UDim2.new(1, 0, 0, 34)
-		holder.BackgroundTransparency = 1
-		holder.LayoutOrder = #tabBtns + 1
-		holder.Parent = tabHolder
-		local bg = Instance.new("TextButton")
-		bg.Size = UDim2.fromScale(1, 1)
-		bg.BackgroundColor3 = T.surf2
-		bg.BackgroundTransparency = 1
-		bg.AutoButtonColor = false
-		bg.Text = ""
-		bg.Parent = holder
-		corner(bg, 6)
-		local barI = Instance.new("Frame")
-		barI.Size = UDim2.fromOffset(3, 16)
-		barI.Position = UDim2.fromOffset(2, 9)
-		barI.BackgroundColor3 = T.accent
-		barI.BorderSizePixel = 0
-		barI.Visible = false
-		barI.Parent = holder
-		corner(barI, 2)
-		local lbl = Instance.new("TextLabel")
-		lbl.BackgroundTransparency = 1
-		lbl.Position = UDim2.fromOffset(16, 0)
-		lbl.Size = UDim2.new(1, -20, 1, 0)
-		lbl.Font = Enum.Font.GothamBold
-		lbl.TextSize = 12
-		lbl.TextColor3 = T.sub
-		lbl.TextXAlignment = Enum.TextXAlignment.Left
-		lbl.Text = name
-		lbl.Parent = holder
-		tabBtns[name] = { bg = bg, barI = barI, lbl = lbl }
-		bg.Activated:Connect(function()
-			selectTab(name)
-		end)
-	end
-
-	local function uiNotify(txt)
-		local n = Instance.new("TextLabel")
-		n.AnchorPoint = Vector2.new(0.5, 0)
-		n.Position = UDim2.new(0.5, 0, 0, 6)
-		n.Size = UDim2.fromOffset(300, 30)
-		n.BackgroundColor3 = T.surf2
-		n.BorderSizePixel = 0
-		n.Font = Enum.Font.GothamMedium
-		n.TextSize = 12
-		n.TextColor3 = T.text
-		n.Text = txt
-		n.Parent = gui
-		corner(n, 6)
-		stroke(n, T.accent, 1)
-		task.spawn(function()
-			task.wait(2.4)
-			n:Destroy()
-		end)
-	end
-
-	-- typed text setting
-	local function addBox(colv, key, label, hint)
-		local row = Instance.new("Frame")
-		row.Size = UDim2.new(1, 0, 0, 48)
-		row.LayoutOrder = nextOrd(colv)
-		row.BackgroundTransparency = 1
-		row.Parent = colv
-		local lbl = Instance.new("TextLabel")
-		lbl.BackgroundTransparency = 1
-		lbl.Size = UDim2.new(1, 0, 0, 18)
-		lbl.Font = Enum.Font.Gotham
-		lbl.TextSize = 13
-		lbl.TextColor3 = T.text
-		lbl.TextXAlignment = Enum.TextXAlignment.Left
-		lbl.Text = label
-		lbl.Parent = row
-		local box = Instance.new("TextBox")
-		box.Size = UDim2.new(1, 0, 0, 24)
-		box.Position = UDim2.fromOffset(0, 20)
-		box.BackgroundColor3 = T.surf
-		box.BorderSizePixel = 0
-		box.ClearTextOnFocus = false
-		box.Font = Enum.Font.Gotham
-		box.TextSize = 12
-		box.TextColor3 = T.text
-		box.PlaceholderText = hint
-		box.PlaceholderColor3 = T.dim
-		box.TextXAlignment = Enum.TextXAlignment.Left
-		box.TextTruncate = Enum.TextTruncate.AtEnd
-		box.Text = CFG[key]
-		box.Parent = row
-		corner(box, 4)
-		stroke(box, T.line, 1)
-		padAll(box, 8, 0, 8, 0)
-		box.FocusLost:Connect(function()
-			CFG[key] = box.Text
-			logLine("[SET]", key, "=", box.Text)
-			saveConfig()
-		end)
-		table.insert(redraw, function()
-			box.Text = CFG[key]
-		end)
-	end
-	-- button that steps through the rarities
-	local function addRarity(colv, key, label)
+	local function addRarity(column, key, text)
 		local b
 		local function render()
-			b.Text = label .. ": " .. CFG[key]
+			b.Text = text .. ": " .. CFG[key]
 		end
-		b = addButton(colv, "", function()
+		b = addButton(column, "", T.cream, T.text, function()
 			local list = G.CowsCfg.RarityOrder
 			CFG[key] = list[(table.find(list, CFG[key]) or 0) % #list + 1]
 			logLine("[SET]", key, "=", CFG[key])
 			render()
 			saveConfig()
 		end)
-		b.Size = UDim2.new(1, 0, 0, 26)
-		b.BackgroundColor3 = T.surf2
-		b.TextColor3 = T.text
-		b.TextSize = 12
 		render()
 		table.insert(redraw, render)
 	end
-	-- a checkbox that also clears its feature's failed live checks when it's switched back on
-	local function check(colv, key, label)
-		table.insert(redraw, (addCheck(colv, key, label, function(on)
-			if on then
-				Proof.reset(key)
-			end
-		end)))
+	local function addBox(column, key, text, hint)
+		local row = rowOf(column, 50)
+		label(row, text, 13, T.text, BODY, { Size = UDim2.new(1, 0, 0, 20), ZIndex = 3 })
+		local field_ = make("TextBox", row, {
+			Position = UDim2.fromOffset(2, 21), Size = UDim2.new(1, -4, 0, 25), BackgroundColor3 = T.hide, ClearTextOnFocus = false,
+			Font = BODY, TextSize = 12, TextColor3 = T.text, PlaceholderText = hint, PlaceholderColor3 = T.sub, Text = CFG[key],
+			TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
+		})
+		corner(field_, 8)
+		stroke(field_, T.spot, 2)
+		make("UIPadding", field_, { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+		field_.FocusLost:Connect(function()
+			CFG[key] = field_.Text
+			logLine("[SET]", key, "=", field_.Text)
+			saveConfig()
+		end)
+		table.insert(redraw, function()
+			field_.Text = CFG[key]
+		end)
 	end
 
-	addTab("FARM")
-	addTab("CALVES")
-	addTab("SHOP")
-	addTab("CONFIG")
+	-- ---- pages ----
+	local pages, tabs = {}, {}
+	local function makePage(name)
+		local page = make("Frame", pageArea, { Name = name, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false, ZIndex = 2 })
+		pages[name] = page
+		local columns = {}
+		for i = 1, 2 do
+			local card = make("Frame", page, {
+				Position = UDim2.new((i - 1) * 0.5, i == 1 and 12 or 5, 0, 24), Size = UDim2.new(0.5, -17, 1, -40), BackgroundColor3 = T.card, ZIndex = 2,
+			})
+			corner(card, 14)
+			stroke(card, T.spot, 2)
+			columns[i] = make("ScrollingFrame", card, {
+				Position = UDim2.fromOffset(12, 7), Size = UDim2.new(1, -16, 1, -14), BackgroundTransparency = 1, ScrollBarThickness = 4,
+				ScrollBarImageColor3 = T.nose, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 3,
+			})
+			make("UIPadding", columns[i], { PaddingRight = UDim.new(0, 10), PaddingLeft = UDim.new(0, 2), PaddingBottom = UDim.new(0, 6) })
+			make("UIListLayout", columns[i], { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 1) })
+		end
+		return columns[1], columns[2]
+	end
+	local function selectTab(name)
+		for key, page in pairs(pages) do
+			page.Visible = key == name
+		end
+		for key, tab in pairs(tabs) do
+			local on = key == name
+			tab.button.BackgroundTransparency = on and 0 or 1
+			tab.rim.Enabled = on
+			tab.spot.Visible = on
+			tab.name.TextColor3 = on and T.text or T.hide
+		end
+	end
+	for i, name in ipairs({ "FARM", "CALVES", "SHOP", "CONFIG" }) do
+		local button = make("TextButton", side, {
+			Position = UDim2.fromOffset(10, 28 + (i - 1) * 50), Size = UDim2.new(1, -24, 0, 42), BackgroundColor3 = T.hide,
+			AutoButtonColor = false, Text = "", ZIndex = 3,
+		})
+		corner(button, 14)
+		local spot = make("CanvasGroup", button, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 3 })
+		corner(spot, 14)
+		patch(spot, 92, 27, 36, 28, 0, 3)
+		icon(button, ICON[name][1], ICON[name][2], 6, 6, 30, 4)
+		tabs[name] = {
+			button = button, rim = stroke(button, T.spot, 2), spot = spot,
+			name = label(button, name, 14, T.hide, TITLE, { Position = UDim2.fromOffset(42, 0), Size = UDim2.new(1, -44, 1, 0), ZIndex = 5 }),
+		}
+		button.Activated:Connect(function()
+			selectTab(name)
+		end)
+	end
 
-	local _, fL, fR = makePage("FARM")
-	addHeader(fL, "Auto farm", true)
-	check(fL, "Enabled", "Run")
-	addHeader(fL, "Cheese")
-	check(fL, "Milk", "Hand-milk cows")
-	check(fL, "Collect", "Collect the tank")
-	check(fL, "Mix", "Mix and stir")
-	check(fL, "Press", "Squeeze")
-	check(fL, "ManagePress", "Manage the Auto-Press")
-	addHeader(fL, "Till")
-	check(fL, "Till", "Answer customers")
-	check(fL, "Haggle", "Haggle")
-	check(fL, "CashierSpecials", "Cashier takes x3 / x10")
-	addHeader(fL, "Cows")
-	check(fL, "Feed", "Feed cows")
-	addHeader(fR, "Now", true)
-	local taskLine = addText(fR, "")
-	taskLine.TextColor3 = T.text
-	taskLine.TextWrapped = true
-	taskLine.Size = UDim2.new(1, 0, 0, 34)
-	local cashLine = addText(fR, "")
-	local strengthLine = addText(fR, "")
-	local goalLine = addText(fR, "")
-	addHeader(fR, "Next buy")
-	local planLine = addText(fR, "")
-	planLine.TextWrapped = true
-	planLine.Size = UDim2.new(1, 0, 0, 34)
-	planLine.TextYAlignment = Enum.TextYAlignment.Top
-	addHeader(fR, "This session")
-	local wheelLine = addText(fR, "")
-	local haggleLine = addText(fR, "")
-	local calfLine = addText(fR, "")
-	local buyLine = addText(fR, "")
+	local function notify(text)
+		local bell = make("Frame", win, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 40, 0, TOP + 8), Size = UDim2.fromOffset(300, 34), BackgroundColor3 = T.gold, ZIndex = 20 })
+		corner(bell, 12)
+		stroke(bell, T.spot, 2)
+		label(bell, "🔔  " .. text, 13, T.text, STRONG, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 21 })
+		task.delay(2.4, function()
+			bell:Destroy()
+		end)
+	end
 
-	local _, cL, cR = makePage("CALVES")
-	addHeader(cL, "Catching", true)
-	check(cL, "Catch", "Catch better calves")
-	check(cL, "Guaranteed", "Go for guaranteed spawns")
-	check(cL, "Train", "Train for the next rarity")
-	check(cL, "EquipBest", "Keep the best cows out")
-	addSlider(cL, "MinGain", "Must beat old cow by", 0, 100, 1, "%")
-	addRarity(cL, "CatchFrom", "Catch from")
-	addHeader(cR, "Sell stored cows", true)
-	check(cR, "SellCows", "Sell when the bag is full")
-	addHeader(cR, "Never sell")
-	addRarity(cR, "KeepRarity", "This rarity and up")
-	check(cR, "KeepHuge", "Huge cows")
-	check(cR, "KeepMutated", "Mutated or starred cows")
-	addBox(cR, "KeepList", "These breeds", "Panda, Bee Cow")
-	addText(cR, "placed and limited cows stay")
+	local L, R = makePage("FARM")
+	check(L, "Enabled", "Run the farm")
+	addHeader(L, "Cheese")
+	check(L, "Milk", "Hand-milk cows")
+	check(L, "Collect", "Collect the tank")
+	check(L, "Mix", "Mix and stir")
+	check(L, "Press", "Squeeze")
+	check(L, "ManagePress", "Manage Auto-Press")
+	addHeader(L, "Till")
+	check(L, "Till", "Answer customers")
+	check(L, "Haggle", "Haggle")
+	check(L, "CashierSpecials", "Cashier takes x3/x10")
+	addHeader(L, "Cows")
+	check(L, "Feed", "Feed cows")
+	addHeader(R, "Right now")
+	local live = {}
+	live.task = addText(R, "", 34)
+	live.task.TextWrapped = true
+	live.task.TextColor3 = T.text
+	live.cash = addText(R, "", 22, "money")
+	live.strength = addText(R, "", 22, "strength")
+	live.goal = addText(R, "", 22, "goal")
+	addHeader(R, "Next buy")
+	live.plan = addText(R, "", 36)
+	live.plan.TextWrapped = true
+	addHeader(R, "This session")
+	live.wheels = addText(R, "", 22, "wheels")
+	live.haggles = addText(R, "", 22, "haggles")
+	live.calves = addText(R, "", 22, "calves")
+	live.bought = addText(R, "", 22, "bought")
 
-	local _, sL, sR = makePage("SHOP")
-	addHeader(sL, "Spend cash", true)
-	check(sL, "BuyUpgrades", "Upgrades")
-	check(sL, "BuyLasso", "Lassos")
-	check(sL, "BuyFood", "Food")
-	addSlider(sL, "MaxPayback", "Longest payback", 5, 1440, 5, " min")
-	addSlider(sL, "Reserve", "Never spend", 0, 90, 5, "%")
-	addHeader(sR, "Free stuff", true)
-	check(sR, "Gifts", "Daily and playtime gifts")
-	check(sR, "Quests", "Quests")
-	check(sR, "WinterPresent", "Winter present")
-	check(sR, "Crates", "Open crates I own")
-	check(sR, "LikeReward", "Like reward")
-	check(sR, "Bubble", "Strength bubble")
-	addHeader(sR, "Rebirth")
-	check(sR, "Rebirth", "Rebirth when affordable")
-	addText(sR, "resets cash, Strength, upgrades,")
-	addText(sR, "milk and cheese")
+	L, R = makePage("CALVES")
+	addHeader(L, "Catching")
+	check(L, "Catch", "Catch better calves")
+	check(L, "Guaranteed", "Guaranteed spawns")
+	check(L, "Train", "Train for the next")
+	check(L, "EquipBest", "Keep best cows out")
+	addSlider(L, "MinGain", "Must be better by", 0, 100, 1, "%")
+	addRarity(L, "CatchFrom", "Catch from")
+	addHeader(R, "Sell stored cows")
+	check(R, "SellCows", "Sell when bag is full")
+	addHeader(R, "Never sell")
+	addRarity(R, "KeepRarity", "Keep from")
+	check(R, "KeepHuge", "Huge cows")
+	check(R, "KeepMutated", "Mutated or starred")
+	addBox(R, "KeepList", "These breeds", "Panda, Bee Cow")
+	addText(R, "placed and limited cows stay")
 
-	local _, oL, oR = makePage("CONFIG")
-	addHeader(oL, "Session", true)
-	check(oL, "AntiIdle", "Stop the idle kick")
-	check(oL, "Reload", "Reload after a rejoin")
-	check(oL, "LogToFile", "Log to a file")
-	addHeader(oL, "Config")
-	addButton(oL, "Save", function()
+	L, R = makePage("SHOP")
+	addHeader(L, "Spend cash")
+	check(L, "BuyUpgrades", "Upgrades")
+	check(L, "BuyLasso", "Lassos")
+	check(L, "BuyFood", "Food")
+	addSlider(L, "MaxPayback", "Longest payback", 5, 1440, 5, " min")
+	addSlider(L, "Reserve", "Never spend", 0, 90, 5, "%")
+	addHeader(L, "Rebirth")
+	check(L, "Rebirth", "Rebirth when ready")
+	addText(L, "resets cash, Strength, upgrades,", 16)
+	addText(L, "milk and cheese", 16)
+	addHeader(R, "Free stuff")
+	check(R, "Gifts", "Daily and playtime")
+	check(R, "Quests", "Quests")
+	check(R, "WinterPresent", "Winter present")
+	check(R, "Crates", "Open my crates")
+	check(R, "LikeReward", "Like reward")
+	check(R, "Bubble", "Strength bubble")
+
+	L, R = makePage("CONFIG")
+	addHeader(L, "Session")
+	check(L, "AntiIdle", "Stop the idle kick")
+	check(L, "Reload", "Reload after rejoin")
+	check(L, "LogToFile", "Log to a file")
+	addHeader(L, "Config")
+	addButton(L, "Save", T.grass, T.hide, function()
 		saveConfig()
-		uiNotify("saved to " .. CONFIG_FILE)
+		notify("saved")
 	end)
-	addButton(oL, "Load", function()
+	addButton(L, "Load", T.cream, T.text, function()
 		loadConfig()
 		for _, f in ipairs(redraw) do
 			f()
 		end
-		uiNotify("loaded")
+		notify("loaded")
 	end)
-	addButton(oL, "Copy log", function()
+	addButton(L, "Copy log", T.cream, T.text, function()
 		if typeof(setclipboard) == "function" then
 			setclipboard(table.concat(LOGS.lines, "\n"))
-			uiNotify("log copied")
+			notify("log copied")
 		else
-			uiNotify("no clipboard here, turn on Log to a file")
+			notify("no clipboard: use Log to a file")
 		end
 	end)
-	addButton(oL, "KILL SWITCH", function()
+	addButton(L, "KILL SWITCH", T.bad, T.hide, function()
 		if _G.__CheeseHub then
 			_G.__CheeseHub.destroy()
 		end
 	end)
-	addText(oL, "build " .. BUILD .. ", Insert hides the menu")
-	addHeader(oR, "Live checks", true)
-	local proofLines = {}
+	addText(L, "Insert hides the menu")
+	addHeader(R, "Live checks")
+	local checks = {}
 	for i, key in ipairs(Proof.order) do
-		proofLines[i] = addText(oR, "")
-		proofLines[i].Size = UDim2.new(1, 0, 0, 16)
+		local row = rowOf(R, 17)
+		checks[i] = {
+			key = key, dot = box(row, 1, 4, 10, 9, T.sub, nil, { ZIndex = 3 }),
+			text = label(row, "", 12, T.sub, BODY, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -18, 1, 0), ZIndex = 3 }),
+		}
 	end
-	addButton(oR, "Try stopped ones again", function()
+	addButton(R, "Try stopped ones again", T.gold, T.text, function()
 		Proof.reset()
-		uiNotify("every check reset")
+		notify("every check reset")
 	end)
-
 	selectTab("FARM")
 
-	-- drag
+	-- ---- window ----
 	do
-		local dragging, dragStart, startPos = false, nil, nil
-		bar.InputBegan:Connect(function(i)
-			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-				dragging = true
-				dragStart = i.Position
-				startPos = win.Position
+		local dragging, from, start = false, nil, nil
+		bar.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging, from, start = true, input.Position, win.Position
 			end
 		end)
-		table.insert(connections, UserInputService.InputChanged:Connect(function(i)
-			if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-				local d = i.Position - dragStart
-				win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		track(UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local moved = input.Position - from
+				win.Position = UDim2.new(start.X.Scale, start.X.Offset + moved.X, start.Y.Scale, start.Y.Offset + moved.Y)
 			end
 		end))
-		table.insert(connections, UserInputService.InputEnded:Connect(function(i)
-			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		track(UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 				dragging = false
 			end
 		end))
 	end
-
-	local collapsed = false
-	minBtn.Activated:Connect(function()
-		collapsed = not collapsed
-		body.Visible = not collapsed
-		win.Size = collapsed and UDim2.fromOffset(640, 38) or UDim2.fromOffset(640, 440)
+	local folded = false
+	minButton.Activated:Connect(function()
+		folded = not folded
+		body.Visible = not folded
+		win.Size = UDim2.fromOffset(W, folded and TOP or H)
 	end)
-	closeBtn.Activated:Connect(function()
+	closeButton.Activated:Connect(function()
 		win.Visible = false
-		uiNotify("Insert to reopen")
+		logLine("[SET] menu hidden, Insert brings it back")
 	end)
-	table.insert(connections, UserInputService.InputBegan:Connect(function(i, gpe)
-		if not gpe and i.KeyCode == CFG.HideKey then
+	track(UserInputService.InputBegan:Connect(function(input, typed)
+		if not typed and input.KeyCode == CFG.HideKey then
 			win.Visible = not win.Visible
 		end
 	end))
 
+	-- ---- live numbers ----
 	task.spawn(function()
-		local colours = { unverified = T.dim, works = Color3.fromRGB(90, 210, 130), off = Color3.fromRGB(240, 90, 90) }
+		local colours = { unverified = T.sub, works = T.good, off = T.bad }
 		while running and gui.Parent do
 			LOGS.toFile = CFG.LogToFile
 			local perMinute = "$" .. short(S.perMinute()) .. " / min"
-			statusLbl.Text = perMinute .. "  ·  " .. tostring(stats.status)
-			taskLine.Text = tostring(stats.status)
-			cashLine.Text = "income: " .. perMinute
-			if S.farm then
-				strengthLine.Text = "strength: " .. short(G.RangeMath.playerStrength(S.farm))
-			end
-			goalLine.Text = S.goal and ("training for: " .. S.goal.rarity .. " at " .. short(S.goal.need)) or "training for: nothing worth it"
-			planLine.Text = stats.plan
-			wheelLine.Text = "batches pressed: " .. stats.wheels
-			haggleLine.Text = string.format("haggles won / lost: %d / %d", stats.haggled, stats.walked)
-			calfLine.Text = "calves home: " .. stats.caught
-			buyLine.Text = "upgrades and lassos: " .. stats.bought
-			for i, key in ipairs(Proof.order) do
-				local row = Proof.row[key]
-				proofLines[i].Text = row.label .. ": " .. row.state
-				proofLines[i].TextColor3 = colours[row.state]
+			statusLabel.Text = perMinute .. "  ·  " .. tostring(stats.status)
+			live.task.Text = tostring(stats.status)
+			live.cash.Text = perMinute
+			live.strength.Text = S.farm and short(G.RangeMath.playerStrength(S.farm)) .. " Strength" or "waiting"
+			live.goal.Text = S.goal and ("next: " .. S.goal.rarity .. " at " .. short(S.goal.need)) or "next: nothing worth it"
+			live.plan.Text = stats.plan
+			live.wheels.Text = "batches pressed: " .. stats.wheels
+			live.haggles.Text = string.format("haggles won / lost: %d / %d", stats.haggled, stats.walked)
+			live.calves.Text = "calves home: " .. stats.caught
+			live.bought.Text = "upgrades, lassos: " .. stats.bought
+			for _, line in ipairs(checks) do
+				local row = Proof.row[line.key]
+				line.text.Text = row.label .. ": " .. row.state
+				line.text.TextColor3 = row.state == "unverified" and T.sub or T.text
+				line.dot.BackgroundColor3 = colours[row.state]
 			end
 			task.wait(0.3)
+		end
+	end)
+	-- the cows: one blinks, one takes a walk. Nothing moves while the menu is hidden.
+	task.spawn(function()
+		local clock, x = 0, W * 0.6
+		while running and gui.Parent do
+			local passed = task.wait(0.05)
+			if win.Visible then
+				clock = clock + passed
+				local shut = not CFG.Enabled or clock % 4 < 0.14
+				for _, eye in ipairs(eyes) do
+					eye.Size = UDim2.fromOffset(11, shut and 3 or 13)
+					eye.Position = UDim2.fromOffset(eye.Position.X.Offset, shut and 34 or 28)
+					for _, part in ipairs(eye:GetChildren()) do
+						if part:IsA("Frame") then
+							part.Visible = not shut
+						end
+					end
+				end
+				head.Rotation = CFG.Enabled and math.sin(clock * 1.3) * 2 or 5
+				if CFG.Enabled and not folded then
+					-- off the right edge, back in on the left
+					x = x + passed * 20
+					if x > W + 8 then
+						x = -56
+					end
+					for i, leg in ipairs(legs) do
+						leg.Rotation = math.sin(clock * 9 + (i % 2) * math.pi) * 16
+					end
+					tail.Rotation = 14 + math.sin(clock * 5) * 14
+					cow.Position = UDim2.fromOffset(x, 5 + math.abs(math.sin(clock * 9)) * -1.5)
+				end
+			end
 		end
 	end)
 
