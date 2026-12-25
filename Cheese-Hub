@@ -1,4 +1,4 @@
--- Cheese Hub  ·  by 1xjo  ·  b0002
+-- Cheese Hub  ·  by 1xjo  ·  b0003
 -- Auto-farm for "Start A Cheese Farm" (place 91005781561061, XMAS build).
 -- Every number about cows, cheese, prices, reach and timing is read from the game's own modules.
 -- What it sends, taken from the client scripts in the dump:
@@ -20,7 +20,7 @@ local RunService = game:GetService("RunService")
 local PathfindingService = game:GetService("PathfindingService")
 
 local LocalPlayer = Players.LocalPlayer
-local BUILD = "b0002"
+local BUILD = "b0003"
 local PLACE = 91005781561061
 local SOURCE = "https://raw.githubusercontent.com/4joj/Build-A-Ball-v2/main/Cheese-Hub"
 
@@ -296,6 +296,19 @@ local S = {
 	accuracy = 0.85,
 	grade = nil, -- average multiplier of hand-made batches, measured
 	bad = {}, -- wildId -> time it may be tried again
+	-- filled in while it runs
+	plot = nil,
+	ui = nil, -- the game's own Ui module
+	goal = nil, -- rarity being trained for
+	next = nil, -- upgrade or lasso to buy now
+	saving = false, -- holding cash for a rebirth
+	haggling = false,
+	mixFrom = nil,
+	collectedAt = nil,
+	trainFrom = nil,
+	shoppedAt = nil,
+	notice = nil, -- last message from the game
+	noticeAt = 0,
 }
 
 local function onFarm(farm)
@@ -2067,7 +2080,7 @@ end
 
 -- ============================ till ============================
 -- Answers over the register remote, so it runs beside whatever the worker is doing on the farm.
-local Till = { answered = {}, waiting = false }
+local Till = { answered = {}, waiting = false, left = nil }
 
 local function myOffer()
 	local folder = workspace:FindFirstChild("Customers")
@@ -2197,7 +2210,7 @@ function Do.till()
 end
 
 -- ============================ free stuff ============================
-local Claims = { rest = {} }
+local Claims = { rest = {}, next = 0, liked = false, bubbled = nil }
 local function claim(key, action, argument, good)
 	if not Proof.ok("CLAIM") or os.clock() < (Claims.rest[key] or 0) then
 		return
